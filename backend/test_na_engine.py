@@ -1,5 +1,5 @@
 import pytest
-from na_engine import (interpolate, rate_of_change, find_peaks,
+from backend.na_engine import (interpolate, rate_of_change, find_peaks,
                        trapezoidal, bisection, time_to_capacity)
 
 
