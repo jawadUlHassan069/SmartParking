@@ -1,0 +1,17 @@
+# SmartPark backend dependencies
+# Install with: pip install -r requirements.txt
+
+# Web framework
+fastapi==0.115.5
+
+# ASGI server (run with: uvicorn main:app --reload)
+uvicorn[standard]==0.32.1
+
+# HTTP client used by FastAPI's TestClient
+httpx==0.27.2
+
+# Data validation (FastAPI uses this for request/response models)
+pydantic==2.10.3
+
+# Testing
+pytest==8.3.4
