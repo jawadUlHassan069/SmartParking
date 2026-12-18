@@ -1,17 +1,32 @@
 # SmartPark backend dependencies
 # Install with: pip install -r requirements.txt
+# Run from backend/
 
-# Web framework
+# ── Web framework ─────────────────────────────────────────────────────────────
 fastapi==0.115.5
+uvicorn[standard]==0.32.1   # ASGI server: python -m uvicorn main:app --reload
 
-# ASGI server (run with: uvicorn main:app --reload)
-uvicorn[standard]==0.32.1
-
-# HTTP client used by FastAPI's TestClient
+# ── HTTP client (used by FastAPI TestClient in tests) ─────────────────────────
 httpx==0.27.2
 
-# Data validation (FastAPI uses this for request/response models)
+# ── Data validation (FastAPI request/response models) ─────────────────────────
 pydantic==2.10.3
 
-# Testing
+# ── Database ──────────────────────────────────────────────────────────────────
+sqlalchemy==2.0.36          # ORM: models.py, db.py
+psycopg2-binary==2.9.10     # PostgreSQL driver (not needed if using SQLite only)
+
+# ── Environment / secrets ─────────────────────────────────────────────────────
+python-dotenv==1.0.1        # reads backend/.env into os.environ
+
+# ── Data loading ──────────────────────────────────────────────────────────────
+pandas==2.2.3               # CSV cleaning in load_data.py
+numpy==2.1.3                # used by pandas
+
+# ── LangGraph agent ───────────────────────────────────────────────────────────
+langgraph==1.3.4
+langchain-core==0.3.28
+langchain-openai==0.2.14    # ChatOpenAI; swap this out to change LLM provider
+
+# ── Testing ───────────────────────────────────────────────────────────────────
 pytest==8.3.4

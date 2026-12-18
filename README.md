@@ -1,102 +1,165 @@
 # SmartPark
 
-Parking occupancy analysis and prediction, built as the semester project for Numerical Analysis Lab (GSL-321), Bahria University Karachi Campus, BSE-7A.
+Semester project for **Numerical Analysis Lab (GSL-321)**  
+Bahria University Karachi Campus — BSE-7A
 
-The idea is simple. Given a history of how full a car park was at different times, can we estimate how full it was in between readings, how fast it was filling, how much total demand it handled, and when it will probably run out of space?
+Applies five numerical methods from the lab manual to UCI Parking Birmingham data
+(≈35 000 readings, 30 car parks, 2016). The methods are the core of the project;
+the API, database, frontend, and assistant are built to present them.
 
-Each of those questions maps to a numerical method from the lab manual, and the project wraps them in a forecasting model, an API, a dashboard and a chat assistant.
+---
 
-## Scope
+## Project Status
 
-SmartPark is software only. It uses no cameras, sensors, gates or live hardware. It runs on the UCI Birmingham Parking dataset (30 car parks, 35,717 records from 2016), so the results demonstrate the approach. They do not show live availability in Karachi or anywhere else.
-
-## The numerical methods
-
-| Question | Method | Lab |
-|---|---|---|
-| How full was it between two readings? | Linear (first-order Lagrange) interpolation | 7 |
-| Is it filling or emptying, and how fast? | First finite difference (spaces per minute) | 8 |
-| Where are the peaks? | Rate changes sign from positive to negative | 8 |
-| How much total demand did it handle? | Trapezoidal rule with unequal segments | 10 |
-| When will it reach capacity? | Bisection on `forecast(t) - capacity = 0` | 4 |
-
-A few decisions that matter for correctness:
-
-- Interpolation refuses to extrapolate. Asking for a time outside the two readings is an error.
-- Only a positive-to-negative rate change counts as a peak. Negative-to-positive is a low point.
-- The trapezoidal rule can skip large gaps, so overnight periods with no data are not counted as usage.
-- Bisection needs a sign change at both ends. If a car park never fills in the window, the code returns `None` rather than inventing a time.
-
-## Tech stack
-
-| Part | Technology |
+| Module | Status |
 |---|---|
-| Frontend | React |
-| Backend | Python, FastAPI (REST) |
-| Data processing | Pandas, NumPy |
-| Forecasting | scikit-learn |
-| Database | PostgreSQL |
-| Assistant | LangGraph with an API-based LLM |
+| `na_engine.py` — 5 numerical methods | ✅ Done |
+| `main.py` — REST API (all endpoints) | ✅ Done |
+| `models.py`, `db.py` — SQLAlchemy ORM | ✅ Done |
+| `load_data.py` — CSV cleaner + loader | ✅ Done |
+| `forecast.py` — placeholder forecast stub | ✅ Done (straight-line placeholder) |
+| `agent.py` — LangGraph assistant | ✅ Done |
+| Frontend — React + Vite, 4 tabs | ✅ Done |
+| **ML forecasting model** | ❌ Not started (student builds separately) |
 
-## Modules
+---
 
-1. Dataset preparation and database
-2. Frontend dashboard
-3. ML forecasting
-4. Numerical analysis engine
-5. Assistant and backend/tool integration
+## Requirements
 
-## Status
+- Python 3.14
+- Node.js 18+ and npm
 
-| Module | State |
-|---|---|
-| Numerical analysis engine | Done, with tests |
-| API (FastAPI) | In progress |
-| Dataset and database | Not started |
-| Forecasting | Not started |
-| Dashboard | Not started |
-| Assistant | Not started |
+---
 
-## Database design
+## Setup
 
-- `ParkingFacility` (facility_id, name, capacity)
-- `OccupancyRecord` (record_id, facility_id, timestamp, occupied_spaces)
-- `PredictionRecord` (prediction_id, facility_id, target_time, predicted_occupancy, model_version, created_at)
-
-A facility has many occupancy records and many prediction records.
-
-## Running what exists
-
-The numerical engine has no dependencies beyond Python. To run its tests:
+### 1. Clone / download the project
 
 ```
-pip install pytest
-python -m pytest
+cd SmartParking
 ```
 
-To start the API once `main.py` is in place:
+### 2. Backend — install dependencies
 
 ```
-pip install "fastapi[standard]"
-fastapi dev main.py
+cd backend
+pip install -r requirements.txt
 ```
 
-Interactive docs appear at `http://127.0.0.1:8000/docs`.
-
-## Layout
+### 3. Create the environment file
 
 ```
-na_engine.py        numerical methods, plain Python
-test_na_engine.py   tests with hand-checked expected values
-main.py             FastAPI endpoints
+cp .env.example .env
 ```
 
-## Team
+Open `backend/.env` and fill in your values:
 
-| Name | Enrollment |
-|---|---|
-| Jawad Ul Hassan | 02-131232-069 |
-| Salman Khan | 02-131232-121 |
-| Ifrahim Yousuf | 02-131232-018 |
+```
+DATABASE_URL=postgresql://user:password@localhost:5432/smartpark
+# Leave DATABASE_URL empty to use SQLite (smartpark.db) — fine for local dev.
 
-Course instructor: Engr. Adnan Ur Rehman. Lab instructor: Engr. Hashim Raza.
+OPENAI_API_KEY=sk-...
+LLM_MODEL=gpt-4o-mini
+```
+
+If `DATABASE_URL` is not set, the backend uses SQLite automatically.  
+If `OPENAI_API_KEY` is not set, `POST /chat` returns a 503 with a clear message.
+
+### 4. Frontend — install dependencies
+
+```
+cd ../frontend
+npm install
+```
+
+---
+
+## Running
+
+### Backend
+
+Run from the `backend/` folder:
+
+```
+python -m uvicorn main:app --reload
+```
+
+The API starts at `http://127.0.0.1:8000`.  
+Interactive docs: `http://127.0.0.1:8000/docs`
+
+### Frontend
+
+Run from the `frontend/` folder:
+
+```
+npm run dev
+```
+
+Opens at `http://localhost:5173`.
+
+---
+
+## Loading the dataset
+
+Place the UCI Parking Birmingham CSV at `backend/data/dataset.csv`  
+(columns: `SystemCodeNumber`, `Capacity`, `Occupancy`, `LastUpdated`).
+
+Then run from `backend/`:
+
+```
+python load_data.py
+```
+
+The script prints how many rows each cleaning rule removed and how many records were inserted. Safe to run twice — existing rows are skipped.
+
+**The backend starts and all calculator endpoints work without this step.**  
+The Facilities, Forecast, and availability endpoints return empty results until data is loaded.
+
+---
+
+## Running tests
+
+Run from the **project root** (`SmartParking/`):
+
+```
+python -m pytest backend/ -v
+```
+
+Expected result: all tests pass; a few are skipped with the message  
+*"requires loaded data — run load_data.py first"*.
+
+Those skipped tests cover the availability endpoint and agent tool functions.  
+They will pass once `load_data.py` has been run.
+
+---
+
+## Numerical methods reference
+
+| Question | Method | Lab | Function |
+|---|---|---|---|
+| Occupancy between readings | Lagrange interpolation (1st order) | 7 | `interpolate` |
+| Rate of filling/emptying | First finite difference | 8 | `rate_of_change` |
+| Peaks | Sign-change detection (+ → −) | 8 | `find_peaks` |
+| Accumulated utilization | Trapezoidal rule (unequal spacing) | 10 | `trapezoidal` |
+| Time until full | Bisection on forecast(t) − capacity = 0 | 4 | `time_to_capacity` |
+
+---
+
+## Architecture
+
+```
+React (port 5173) ──HTTP──> FastAPI main.py (port 8000) ──> na_engine.py
+                                                         ──> forecast.py
+                                                         ──> db.py / models.py
+                                                         ──> agent.py (POST /chat)
+```
+
+- All maths lives in `na_engine.py`. `main.py` contains no arithmetic.
+- `forecast.py` holds a straight-line placeholder. The ML model will replace one lambda inside `get_forecast_function()` without touching anything else.
+- The LangGraph agent calls the same functions the HTTP endpoints do, so numbers are always identical.
+
+---
+
+## Files not committed
+
+`.env`, `venv/`, `__pycache__/`, `.pytest_cache/`, `backend/data/`

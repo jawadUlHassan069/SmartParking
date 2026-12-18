@@ -13,10 +13,14 @@ Hand-checked values (from context section 8):
 """
 
 import pytest
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from main import app
 
-client = TestClient(app)
+# Patch create_all_tables so the test client doesn't try to create
+# a real database file when the lifespan starts.
+with patch("db.create_all_tables", return_value=None):
+    client = TestClient(app)
 
 
 # ── /interpolate ──────────────────────────────────────────────────────────────
