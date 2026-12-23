@@ -45,8 +45,14 @@ def _make_llm():
         )
     model = os.getenv("LLM_MODEL", "gpt-4o-mini")
 
+    # Optional custom API endpoint. Leave empty for OpenAI; set it to
+    # https://openrouter.ai/api/v1 to use an OpenRouter key (then LLM_MODEL
+    # must be an OpenRouter model name such as openai/gpt-4o-mini).
+    base_url = os.getenv("OPENAI_BASE_URL") or None
+    max_tokens = os.getenv("max_tokens") or None
+
     from langchain_openai import ChatOpenAI
-    return ChatOpenAI(model=model, api_key=api_key)
+    return ChatOpenAI(model=model, api_key=api_key, base_url=base_url,max_tokens=max_tokens)
 
 
 # ── Tool functions ────────────────────────────────────────────────────────────
@@ -60,16 +66,30 @@ def _get_db_session():
 
 
 def tool_list_facilities() -> str:
-    """Return a JSON string listing all facilities with id, name, capacity."""
+    """Return facilities with friendly labels, ids and capacities."""
+
     from models import ParkingFacility
+
     session = _get_db_session()
+
     try:
-        facilities = session.query(ParkingFacility).all()
+        facilities = (
+            session.query(ParkingFacility)
+            .order_by(ParkingFacility.name)
+            .all()
+        )
+
         result = [
-            {"facility_id": f.facility_id, "name": f.name, "capacity": f.capacity}
-            for f in facilities
+            {
+                "facility_id": facility.facility_id,
+                "display_name": f"Car Park {index:02d}",
+                "capacity": facility.capacity,
+            }
+            for index, facility in enumerate(facilities, start=1)
         ]
+
         return json.dumps(result)
+
     finally:
         session.close()
 
@@ -107,192 +127,125 @@ def tool_get_occupancy(facility_id: int, start: str = None, end: str = None) -> 
     finally:
         session.close()
 
+def tool_get_analysis(
+    facility_id: int,
+    start: str = None,
+    end: str = None
+) -> str:
 
-def tool_get_analysis(facility_id: int, start: str = None, end: str = None) -> str:
-    """
-    Return rates, peaks, and utilization for a facility.
-    Uses max_gap=120 minutes to skip overnight gaps.
-    """
-    import na_engine as na
-    from forecast import _to_minutes
-    from models import OccupancyRecord, ParkingFacility
+    """Use the API's same-day analysis implementation."""
+
+    from fastapi import HTTPException
+
     session = _get_db_session()
+
     try:
-        facility = session.get(ParkingFacility, facility_id)
-        if facility is None:
-            return json.dumps({"error": f"Facility {facility_id} not found"})
 
-        q = session.query(OccupancyRecord).filter(
-            OccupancyRecord.facility_id == facility_id
+        from main import facility_analysis
+
+        result = facility_analysis(
+            facility_id=facility_id,
+            start=start,
+            end=end,
+            max_gap=120.0,
+            session=session,
         )
-        if start:
-            q = q.filter(OccupancyRecord.timestamp >= datetime.fromisoformat(start))
-        if end:
-            q = q.filter(OccupancyRecord.timestamp <= datetime.fromisoformat(end))
 
-        records = q.order_by(OccupancyRecord.timestamp).all()
-        if len(records) < 2:
-            return json.dumps({"error": "Need at least 2 readings"})
+        return json.dumps(result)
 
-        times  = [_to_minutes(r.timestamp) for r in records]
-        values = [r.occupied_spaces for r in records]
-
-        r_list    = na.rates(times, values)
-        peak_list = na.find_peaks(times, values)
-        util_sm   = na.trapezoidal(times, values, max_gap=120.0)
-
-        time_to_iso = {_to_minutes(r.timestamp): r.timestamp.isoformat()
-                       for r in records}
-        peak_iso = [time_to_iso.get(pt) for pt in peak_list]
+    except HTTPException as exc:
 
         return json.dumps({
-            "facility_id": facility_id,
-            "num_records": len(records),
-            "rates_per_minute": r_list,
-            "peak_timestamps": peak_iso,
-            "utilization_space_hours": round(util_sm / 60, 2),
+            "error": exc.detail
         })
+
+    except ValueError as exc:
+
+        return json.dumps({
+            "error": str(exc)
+        })
+
     finally:
         session.close()
 
 
-def tool_get_availability(facility_id: int, at: str, as_of: str = None) -> str:
-    """
-    'Will I get a spot?' Check availability at a future or past time.
-    at and as_of are ISO datetime strings.
-    NOTE: If the forecast is a placeholder, this is stated in the reply.
-    """
-    import na_engine as na
-    from forecast import get_forecast_function, _to_minutes
-    from forecast import STATUS_LIMITED_THRESHOLD, STATUS_FULL_THRESHOLD
-    from models import OccupancyRecord, ParkingFacility
+def tool_get_availability(
+    facility_id: int,
+    at: str,
+    as_of: str = None
+) -> str:
+
+    """Check occupancy using readings from the same calendar day."""
+
+    from fastapi import HTTPException
+
     session = _get_db_session()
+
     try:
-        facility = session.get(ParkingFacility, facility_id)
-        if facility is None:
-            return json.dumps({"error": f"Facility {facility_id} not found"})
 
-        capacity = facility.capacity
-        at_dt    = datetime.fromisoformat(at)
+        from main import facility_availability
 
-        if as_of:
-            as_of_dt = datetime.fromisoformat(as_of)
-        else:
-            latest = (
-                session.query(OccupancyRecord)
-                .filter(OccupancyRecord.facility_id == facility_id)
-                .order_by(OccupancyRecord.timestamp.desc())
-                .first()
-            )
-            if latest is None:
-                return json.dumps({"error": "No readings stored for this facility"})
-            as_of_dt = latest.timestamp
-
-        first = (
-            session.query(OccupancyRecord)
-            .filter(OccupancyRecord.facility_id == facility_id)
-            .order_by(OccupancyRecord.timestamp.asc())
-            .first()
+        result = facility_availability(
+            facility_id=facility_id,
+            at=at,
+            as_of=as_of,
+            session=session,
         )
-        if first and at_dt < first.timestamp:
-            return json.dumps({"error": "at is before the first stored reading"})
 
-        if at_dt <= as_of_dt:
-            before = (
-                session.query(OccupancyRecord)
-                .filter(
-                    OccupancyRecord.facility_id == facility_id,
-                    OccupancyRecord.timestamp <= at_dt,
-                )
-                .order_by(OccupancyRecord.timestamp.desc())
-                .first()
-            )
-            after = (
-                session.query(OccupancyRecord)
-                .filter(
-                    OccupancyRecord.facility_id == facility_id,
-                    OccupancyRecord.timestamp >= at_dt,
-                )
-                .order_by(OccupancyRecord.timestamp.asc())
-                .first()
-            )
-            if before is None or after is None:
-                return json.dumps({"error": "No readings bracket this timestamp"})
+        return json.dumps(result)
 
-            t0 = _to_minutes(before.timestamp)
-            t1 = _to_minutes(after.timestamp)
-            t  = _to_minutes(at_dt)
-            predicted_occ = na.interpolate(
-                t0, before.occupied_spaces, t1, after.occupied_spaces, t
-            )
-            source = "interpolated"
-        else:
-            f, source = get_forecast_function(facility_id, as_of_dt, session)
-            t_ahead = _to_minutes(at_dt) - _to_minutes(as_of_dt)
-            predicted_occ = f(t_ahead)
-
-        spaces_left   = capacity - predicted_occ
-        fraction_left = spaces_left / capacity if capacity > 0 else 0
-        if spaces_left <= 0:
-            status = "likely full"
-        elif fraction_left <= STATUS_LIMITED_THRESHOLD:
-            status = "limited"
-        else:
-            status = "likely available"
-
-        f_ttc, _ = get_forecast_function(facility_id, as_of_dt, session)
-        mins_full = na.time_to_capacity(f_ttc, capacity, 0.0, 600.0)
-
-        note = ""
-        if source == "placeholder":
-            note = " (PLACEHOLDER forecast: ML model not built yet)"
+    except HTTPException as exc:
 
         return json.dumps({
-            "facility_id":         facility_id,
-            "at":                  at_dt.isoformat(),
-            "predicted_occupancy": round(predicted_occ, 2),
-            "spaces_left":         round(spaces_left, 2),
-            "status":              status + note,
-            "source":              source,
-            "minutes_until_full":  round(mins_full, 2) if mins_full else None,
+            "error": exc.detail
         })
+
+    except ValueError as exc:
+
+        return json.dumps({
+            "error": str(exc)
+        })
+
     finally:
         session.close()
 
 
-def tool_get_time_to_capacity(facility_id: int, as_of: str = None) -> str:
-    """When will this facility be full?"""
-    import na_engine as na
-    from forecast import get_forecast_function
-    from models import OccupancyRecord, ParkingFacility
+def tool_get_time_to_capacity(
+    facility_id: int,
+    as_of: str = None
+) -> str:
+
+    """Estimate time to full without crossing the daily closing time."""
+
+    from fastapi import HTTPException
+
     session = _get_db_session()
+
     try:
-        facility = session.get(ParkingFacility, facility_id)
-        if facility is None:
-            return json.dumps({"error": f"Facility {facility_id} not found"})
 
-        if as_of:
-            anchor = datetime.fromisoformat(as_of)
-        else:
-            latest = (
-                session.query(OccupancyRecord)
-                .filter(OccupancyRecord.facility_id == facility_id)
-                .order_by(OccupancyRecord.timestamp.desc())
-                .first()
-            )
-            if latest is None:
-                return json.dumps({"error": "No readings for this facility"})
-            anchor = latest.timestamp
+        from main import facility_time_to_capacity
 
-        f, source = get_forecast_function(facility_id, anchor, session)
-        minutes = na.time_to_capacity(f, facility.capacity, 0.0, 600.0)
+        result = facility_time_to_capacity(
+            facility_id=facility_id,
+            as_of=as_of,
+            t_end=600.0,
+            session=session,
+        )
+
+        return json.dumps(result)
+
+    except HTTPException as exc:
+
         return json.dumps({
-            "facility_id":     facility_id,
-            "as_of":           anchor.isoformat(),
-            "minutes_to_full": round(minutes, 2) if minutes else None,
-            "fills_note":      None if minutes else "does not fill",
-            "forecast_source": source,
+            "error": exc.detail
         })
+
+    except ValueError as exc:
+
+        return json.dumps({
+            "error": str(exc)
+        })
+
     finally:
         session.close()
 
@@ -323,7 +276,7 @@ def _build_graph():
 
     @tool
     def list_facilities() -> str:
-        """List all parking facilities with their id, name, and capacity."""
+        """List parking facilities with friendly labels, IDs and capacities."""
         return tool_list_facilities()
 
     @tool
@@ -343,21 +296,33 @@ def _build_graph():
         return tool_get_analysis(facility_id, start, end)
 
     @tool
-    def get_availability(facility_id: int, at: str, as_of: str = None) -> str:
+    def get_availability(
+    facility_id: int,
+    at: str,
+    as_of: str = None
+    ) -> str:
         """
-        Check if a parking spot is likely available.
-        facility_id: integer id.
-        at: ISO datetime to check (future or past).
-        as_of: optional ISO datetime for 'current time' (defaults to latest reading).
+        Check whether parking spaces are likely available.
+
+        facility_id: integer facility ID.
+        at: target ISO datetime between 08:00 and 16:30.
+        as_of: optional actual reading timestamp on the same date.
+        Never combine readings from different dates.
         """
         return tool_get_availability(facility_id, at, as_of)
 
+
     @tool
-    def get_time_to_capacity(facility_id: int, as_of: str = None) -> str:
+    def get_time_to_capacity(
+    facility_id: int,
+    as_of: str = None
+    ) -> str:
         """
-        Estimate how many minutes until this facility is full.
-        facility_id: integer id.
-        as_of: optional ISO datetime anchor (defaults to latest reading).
+        Estimate minutes until the car park reaches capacity.
+
+        facility_id: integer facility ID.
+        as_of: optional known reading timestamp.
+        The calculation cannot continue beyond 16:30.
         """
         return tool_get_time_to_capacity(facility_id, as_of)
 
@@ -381,13 +346,17 @@ def _build_graph():
         messages: Annotated[list, add_messages]
 
     SYSTEM_PROMPT = (
-        "You are SmartPark assistant. You help users understand parking "
-        "occupancy using numerical methods.\n"
-        "Rules:\n"
-        "- Always use the provided tools to get numbers. Never compute yourself.\n"
-        "- If the forecast source is 'placeholder', tell the user clearly that "
-        "  the ML model is not built yet and the answer is an estimate.\n"
-        "- Be concise and factual."
+    "You are SmartPark assistant. You help users understand parking "
+    "occupancy using numerical methods.\n"
+    "Rules:\n"
+    "- Always use the provided tools to get numbers. Never compute yourself.\n"
+    "- If the forecast source is 'placeholder', clearly tell the user "
+    "that the trained ML model is not connected yet.\n"
+    "- The dataset contains historical daytime readings, not live data.\n"
+    "- Never combine readings from different calendar days.\n"
+    "- Stay within the documented 08:00 to 16:30 operating window.\n"
+    "- Use friendly Car Park labels returned by list_facilities.\n"
+    "- Be concise and factual."
     )
 
     # ── Graph nodes ───────────────────────────────────────────────────────────

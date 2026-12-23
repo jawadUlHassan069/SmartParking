@@ -30,3 +30,7 @@ langchain-openai==0.2.14    # ChatOpenAI; swap this out to change LLM provider
 
 # ── Testing ───────────────────────────────────────────────────────────────────
 pytest==8.3.4
+
+# ── Authentication ────────────────────────────────────────────────────────────
+pwdlib[argon2]==0.4.2       # Argon2 password hashing
+PyJWT==2.15.1               # JWT token creation and verification

@@ -1,19 +1,21 @@
 """
 SmartPark - Database models (SQLAlchemy ORM)
 
-Three tables mirror the design in the context file section 6:
+Five tables:
   ParkingFacility  - one row per car park (id, name, capacity)
   OccupancyRecord  - one row per timestamped reading
   PredictionRecord - one row per saved ML prediction (unused until model is built)
+  User             - registered user (id, username, password_hash, created_at)
+  LoginAttempt     - every login attempt for the guard (id, username, timestamp, success)
 
-SQLAlchemy maps each class to a table. The relationships let us write
-  facility.records  to get all readings for a facility.
+SQLAlchemy maps each class to a table.
 """
 
 from datetime import datetime
 
 from sqlalchemy import (
-    Column, Integer, String, Float, DateTime, ForeignKey, UniqueConstraint,
+    Column, Integer, String, Float, DateTime, ForeignKey,
+    UniqueConstraint, Boolean,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship
 
@@ -31,7 +33,6 @@ class ParkingFacility(Base):
     name        = Column(String, nullable=False, unique=True)
     capacity    = Column(Integer, nullable=False)
 
-    # Back-reference: facility.records gives all OccupancyRecords for this facility.
     records     = relationship("OccupancyRecord", back_populates="facility",
                                order_by="OccupancyRecord.timestamp")
     predictions = relationship("PredictionRecord", back_populates="facility")
@@ -44,29 +45,21 @@ class OccupancyRecord(Base):
     """One timestamped occupancy reading for one facility."""
     __tablename__ = "occupancy_record"
 
-    record_id      = Column(Integer, primary_key=True, autoincrement=True)
-    facility_id    = Column(Integer, ForeignKey("parking_facility.facility_id"),
-                            nullable=False, index=True)
-    timestamp      = Column(DateTime, nullable=False, index=True)
+    record_id       = Column(Integer, primary_key=True, autoincrement=True)
+    facility_id     = Column(Integer, ForeignKey("parking_facility.facility_id"),
+                             nullable=False, index=True)
+    timestamp       = Column(DateTime, nullable=False, index=True)
     occupied_spaces = Column(Float, nullable=False)
 
     facility = relationship("ParkingFacility", back_populates="records")
 
-    # A facility cannot have two readings at the exact same timestamp.
     __table_args__ = (
         UniqueConstraint("facility_id", "timestamp", name="uq_facility_timestamp"),
     )
 
-    def __repr__(self):
-        return (f"<OccupancyRecord facility={self.facility_id} "
-                f"ts={self.timestamp} occ={self.occupied_spaces}>")
-
 
 class PredictionRecord(Base):
-    """
-    One saved prediction. Not used until the ML model is built (Phase 3).
-    The table is created now so the schema is complete.
-    """
+    """One saved ML prediction (not used until the model is built)."""
     __tablename__ = "prediction_record"
 
     prediction_id       = Column(Integer, primary_key=True, autoincrement=True)
@@ -74,11 +67,43 @@ class PredictionRecord(Base):
                                  nullable=False, index=True)
     target_time         = Column(DateTime, nullable=False)
     predicted_occupancy = Column(Float, nullable=False)
-    model_version       = Column(String, nullable=True)   # e.g. "v1.0"
+    model_version       = Column(String, nullable=True)
     created_at          = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     facility = relationship("ParkingFacility", back_populates="predictions")
 
+
+# ── Authentication models ──────────────────────────────────────────────────────
+
+class User(Base):
+    """
+    One registered user.
+    password_hash stores the Argon2 hash — never the plaintext password.
+    """
+    __tablename__ = "user"
+
+    id            = Column(Integer, primary_key=True, autoincrement=True)
+    username      = Column(String, nullable=False, unique=True, index=True)
+    password_hash = Column(String, nullable=False)
+    created_at    = Column(DateTime, default=datetime.utcnow, nullable=False)
+
     def __repr__(self):
-        return (f"<PredictionRecord facility={self.facility_id} "
-                f"target={self.target_time} pred={self.predicted_occupancy}>")
+        return f"<User id={self.id} username={self.username!r}>"
+
+
+class LoginAttempt(Base):
+    """
+    One row per login attempt, used by the login guard to compute scores.
+    success=True means the password was correct.
+    success=False means it was wrong (or the username does not exist).
+    """
+    __tablename__ = "login_attempt"
+
+    id        = Column(Integer, primary_key=True, autoincrement=True)
+    username  = Column(String, nullable=False, index=True)
+    timestamp = Column(DateTime, nullable=False, default=datetime.utcnow)
+    success   = Column(Boolean, nullable=False)
+
+    def __repr__(self):
+        return (f"<LoginAttempt username={self.username!r} "
+                f"ts={self.timestamp} ok={self.success}>")

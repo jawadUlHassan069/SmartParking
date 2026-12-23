@@ -86,23 +86,68 @@ def test_graph_missing_api_key(monkeypatch):
 
 
 def test_chat_endpoint_returns_503_without_key(monkeypatch):
-    """
-    POST /chat returns 503 (not 500) when OPENAI_API_KEY is missing.
-    """
+    """POST /chat returns 503 (not 500) when OPENAI_API_KEY is missing."""
     from fastapi.testclient import TestClient
     from main import app
     import agent
     from unittest.mock import patch
+    from auth import create_token
 
     def raise_runtime(*a, **kw):
         raise RuntimeError("OPENAI_API_KEY is not set in backend/.env.")
 
     monkeypatch.setattr(agent, "run_agent", raise_runtime)
 
-    # Suppress startup DB creation during test.
+    token = create_token(user_id=1, username="tester")
+    headers = {"Authorization": f"Bearer {token}"}
+
     with patch("db.create_all_tables", return_value=None):
         with TestClient(app) as c:
-            r = c.post("/chat", json={"message": "hello"})
+            r = c.post("/chat", json={"message": "hello"}, headers=headers)
 
     assert r.status_code == 503
     assert "error" in r.json()
+
+
+def test_chat_provider_auth_error_returns_502(monkeypatch):
+    """
+    When the LLM provider raises an authentication error (e.g. an OpenRouter
+    key sent to OpenAI), /chat must return a friendly JSON 502 — never a bare
+    500, never key material — and the response must carry CORS headers so a
+    browser can actually read the error.
+    """
+    from fastapi.testclient import TestClient
+    from main import app
+    import agent
+    from unittest.mock import patch
+    from auth import create_token
+
+    class AuthenticationError(Exception):
+        """Stands in for openai.AuthenticationError raised inside the agent."""
+        pass
+
+    def raise_auth(*a, **kw):
+        raise AuthenticationError(
+            "Error code: 401 - Incorrect API key provided: sk-or-v1-***"
+        )
+
+    monkeypatch.setattr(agent, "run_agent", raise_auth)
+
+    token = create_token(user_id=1, username="tester")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Origin": "http://localhost:5173",   # browsers always send an Origin
+    }
+
+    with patch("db.create_all_tables", return_value=None):
+        with TestClient(app) as c:
+            r = c.post("/chat", json={"message": "hello"}, headers=headers)
+
+    assert r.status_code == 502
+    body = r.json()
+    assert "error" in body
+    # The friendly message must not leak the key or provider internals.
+    assert "sk-or" not in body["error"]
+    assert "401" not in body["error"]
+    # CORS header present so the browser can read the JSON error body.
+    assert "access-control-allow-origin" in r.headers

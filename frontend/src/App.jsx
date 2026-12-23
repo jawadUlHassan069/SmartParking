@@ -1,46 +1,103 @@
 /**
  * App.jsx — root component
  *
- * Renders the tab bar and the active tab.
- * Tabs: Calculator | Facilities | Forecast | Assistant
+ * One merged top bar: title on the left, tabs beside it, and the account
+ * area on the right (a single "Sign in" button when logged out, or an
+ * avatar circle with the user's initial and a small menu when logged in).
+ * AuthProvider holds token, activeTab and the assistant draft.
  */
 
-import { useState } from "react";
 import "./App.css";
+import { useState } from "react";
 
 import Calculator from "./tabs/Calculator";
 import Facilities from "./tabs/Facilities";
 import Forecast   from "./tabs/Forecast";
 import Assistant  from "./tabs/Assistant";
+import Auth       from "./tabs/Auth";
+
+import { AuthProvider, useAuth } from "./AuthContext";
 
 const TABS = [
-  { id: "calculator", label: "Calculator",  Component: Calculator },
-  { id: "facilities", label: "Facilities",  Component: Facilities },
-  { id: "forecast",   label: "Forecast",    Component: Forecast   },
-  { id: "assistant",  label: "Assistant",   Component: Assistant  },
+  { id: "calculator", label: "Calculator", Component: Calculator },
+  { id: "facilities", label: "Facilities", Component: Facilities },
+  { id: "forecast",   label: "Forecast",   Component: Forecast   },
+  { id: "assistant",  label: "Assistant",  Component: Assistant  },
+  { id: "auth",       label: "Account",     Component: Auth       },
 ];
 
-export default function App() {
-  const [activeTab, setActiveTab] = useState("calculator");
-  const { Component } = TABS.find((t) => t.id === activeTab);
+/** Right-hand account area. */
+function AccountArea() {
+  const { username, setActiveTab, logout } = useAuth();
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  if (!username) {
+    return (
+      <button className="btn header-btn" onClick={() => setActiveTab("auth")}>
+        Sign in
+      </button>
+    );
+  }
+
+  const initial = username.charAt(0).toUpperCase();
+
+  return (
+    <div className="account-area">
+      <button className="avatar" onClick={() => setMenuOpen(!menuOpen)}
+              title={`Signed in as ${username}`}>
+        {initial}
+      </button>
+      {menuOpen && (
+        <>
+          {/* Click-away layer so the menu closes when tapping elsewhere. */}
+          <div className="menu-backdrop" onClick={() => setMenuOpen(false)} />
+          <div className="menu">
+            <div className="menu-name">{username}</div>
+            <button onClick={() => { setActiveTab("auth"); setMenuOpen(false); }}>
+              Account
+            </button>
+            <button onClick={() => { logout(); setMenuOpen(false); }}>
+              Log out
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function TabbedApp() {
+  const { activeTab, setActiveTab } = useAuth();
+  const { Component } = TABS.find((t) => t.id === activeTab) || TABS[0];
 
   return (
     <>
-      <header>SmartPark</header>
-      <nav>
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            className={activeTab === t.id ? "active" : ""}
-            onClick={() => setActiveTab(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
-      </nav>
+      <header className="topbar">
+        <span className="brand">SmartPark</span>
+        <nav>
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              className={activeTab === t.id ? "active" : ""}
+              onClick={() => setActiveTab(t.id)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </nav>
+        <AccountArea />
+      </header>
       <main>
         <Component />
       </main>
     </>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <TabbedApp />
+    </AuthProvider>
   );
 }

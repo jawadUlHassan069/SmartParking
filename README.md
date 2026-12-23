@@ -19,8 +19,10 @@ the API, database, frontend, and assistant are built to present them.
 | `load_data.py` — CSV cleaner + loader | ✅ Done |
 | `forecast.py` — placeholder forecast stub | ✅ Done (straight-line placeholder) |
 | `agent.py` — LangGraph assistant | ✅ Done |
-| Frontend — React + Vite, 4 tabs | ✅ Done |
+| `auth.py`, `login_guard.py`, `auth_routes.py` — accounts + sign-in guard | ✅ Done |
+| Frontend — React + Vite, 5 tabs incl. Account | ✅ Done (plain-language redesign) |
 | **ML forecasting model** | ❌ Not started (student builds separately) |
+| **Dataset loading** | ❌ Pending — place CSV and run `load_data.py` |
 
 ---
 
@@ -58,12 +60,32 @@ Open `backend/.env` and fill in your values:
 DATABASE_URL=postgresql://user:password@localhost:5432/smartpark
 # Leave DATABASE_URL empty to use SQLite (smartpark.db) — fine for local dev.
 
+SECRET_KEY=<random hex>        # REQUIRED — the app refuses to start without it
+TOKEN_LIFETIME_MINUTES=60
+
 OPENAI_API_KEY=sk-...
 LLM_MODEL=gpt-4o-mini
 ```
 
+Generate a `SECRET_KEY` with:
+`python -c "import secrets; print(secrets.token_hex(32))"`
+
 If `DATABASE_URL` is not set, the backend uses SQLite automatically.  
-If `OPENAI_API_KEY` is not set, `POST /chat` returns a 503 with a clear message.
+If `OPENAI_API_KEY` is not set, `POST /chat` returns a friendly 503.
+
+**Using an OpenRouter key instead of OpenAI?** Set:
+
+```
+OPENAI_API_KEY=sk-or-v1-...
+OPENAI_BASE_URL=https://openrouter.ai/api/v1
+LLM_MODEL=openai/gpt-4o-mini     # must be an OpenRouter model name
+```
+
+Leave `OPENAI_BASE_URL` empty to target OpenAI directly.
+
+If the provider rejects the key, `/chat` returns a friendly JSON 502
+(with CORS headers); a provider rate limit returns 429. The full technical
+error is logged on the server only.
 
 ### 4. Frontend — install dependencies
 
@@ -125,11 +147,19 @@ Run from the **project root** (`SmartParking/`):
 python -m pytest backend/ -v
 ```
 
-Expected result: all tests pass; a few are skipped with the message  
-*"requires loaded data — run load_data.py first"*.
+Last full run: **61 passed, 4 skipped, 0 failed**. The skipped tests are the
+data-dependent availability and agent-tool tests; they pass once
+`load_data.py` has been run.
 
-Those skipped tests cover the availability endpoint and agent tool functions.  
-They will pass once `load_data.py` has been run.
+---
+
+## Accounts and the assistant
+
+The site works without an account. Signing in (Account tab, or the Sign in
+button in the top bar) unlocks the assistant chat, which requires a JWT.
+Passwords are stored as Argon2 hashes; tokens live in memory in the browser
+only. Failed sign-ins are rate-limited by a guard that computes its delays
+with the same numerical-method functions used elsewhere in the project.
 
 ---
 

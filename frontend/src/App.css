@@ -198,3 +198,206 @@ button.btn:disabled {
 
 /* ── Loading ──────────────────────────────────────────────────────────────── */
 .loading { color: #888; font-style: italic; font-size: 0.9rem; }
+
+/* ── Merged top bar (title + tabs + account area) ─────────────────────────── */
+.topbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  background: #1a1a2e;
+  color: #fff;
+  padding: 0.6rem 1.25rem;
+}
+
+.topbar .brand {
+  font-size: 1.15rem;
+  font-weight: bold;
+}
+
+.topbar nav {
+  display: flex;
+  flex-wrap: wrap;
+  background: transparent;
+  flex: 1;
+}
+
+.topbar nav button {
+  padding: 0.5rem 0.9rem;
+  background: none;
+  border: none;
+  color: #c9c9d9;
+  cursor: pointer;
+  font-size: 0.9rem;
+  border-radius: 4px;
+}
+
+.topbar nav button.active {
+  background: #0f3460;
+  color: #fff;
+  font-weight: bold;
+}
+
+.topbar nav button:hover:not(.active) {
+  background: #0f3460aa;
+  color: #fff;
+}
+
+/* ── Header sign-in button ───────────────────────────────────────────────── */
+.btn.header-btn {
+  padding: 0.4rem 1rem;
+  font-size: 0.85rem;
+}
+
+/* ── Account avatar + menu ───────────────────────────────────────────────── */
+.account-area {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: #0f3460;
+  color: #fff;
+  border: 2px solid #4d79b8;
+  font-weight: bold;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+}
+
+.menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  background: #fff;
+  color: #222;
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  min-width: 150px;
+  z-index: 6;
+  overflow: hidden;
+}
+
+.menu-name {
+  padding: 0.6rem 0.9rem;
+  font-weight: bold;
+  border-bottom: 1px solid #eee;
+  font-size: 0.9rem;
+}
+
+.menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 0.55rem 0.9rem;
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.menu button:hover {
+  background: #eef4ff;
+}
+
+/* ── Plain-language helpers ───────────────────────────────────────────────── */
+.help {
+  font-size: 0.85rem;
+  color: #666;
+  margin-bottom: 0.9rem;
+}
+
+.hint {
+  font-size: 0.8rem;
+  color: #888;
+}
+
+/* ── Secondary + small buttons ────────────────────────────────────────────── */
+.btn.secondary {
+  background: #555;
+}
+
+.btn.secondary:hover {
+  background: #333;
+}
+
+.btn.small,
+.btn.secondary.small {
+  padding: 0.25rem 0.6rem;
+  font-size: 0.8rem;
+}
+
+/* ── Reading-rows table (Calculator card 2) ──────────────────────────────── */
+.rows-table {
+  border-collapse: collapse;
+  margin-bottom: 0.9rem;
+}
+
+.rows-table th {
+  text-align: left;
+  font-size: 0.8rem;
+  color: #666;
+  padding: 0.3rem 0.5rem;
+}
+
+.rows-table td {
+  padding: 0.25rem 0.5rem 0.25rem 0;
+}
+
+.rows-table input[type="time"],
+.rows-table input[type="number"] {
+  padding: 0.35rem 0.5rem;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  font-size: 0.9rem;
+}
+
+/* ── Account page two-column card ─────────────────────────────────────────── */
+.account-card {
+  display: flex;
+  gap: 2rem;
+  max-width: 760px;
+  margin: 0 auto;
+  flex-wrap: wrap;
+}
+
+.account-pitch {
+  flex: 1 1 260px;
+  border-right: 1px solid #eee;
+  padding-right: 1.5rem;
+}
+
+.account-form {
+  flex: 1 1 260px;
+}
+
+@media (max-width: 640px) {
+  .account-pitch {
+    border-right: none;
+    padding-right: 0;
+    border-bottom: 1px solid #eee;
+    padding-bottom: 1rem;
+    margin-bottom: 1rem;
+  }
+}
+.step { border-top: 1px solid #eee; padding-top: 0.75rem; margin-top: 0.75rem; }
+.step-title { font-weight: bold; margin-bottom: 0.5rem; }
+.step-title span {
+  display: inline-block; width: 22px; height: 22px; margin-right: 0.5rem;
+  border-radius: 50%; background: #0f3460; color: #fff;
+  text-align: center; line-height: 22px; font-size: 0.8rem;
+}
+.big { font-size: 1.5rem; font-weight: bold; color: #0f3460; }
+.how { margin-top: 0.6rem; font-size: 0.85rem; cursor: pointer; }
+.form-row input[type="time"] { width: 140px; }
+.form-row input[type="date"] { width: 160px; }
+.form-row select { width: 260px; }
