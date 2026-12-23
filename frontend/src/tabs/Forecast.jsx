@@ -1,709 +1,276 @@
-/** Same-day historical forecast demonstration for one car park. */
+/** Forecast tab — from one recorded reading to a later time the same day. */
 
-import { useState, useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { apiFetch } from "../api";
 import { useAuth } from "../AuthContext";
-
-import {
-  timeToMinutes,
-  minutesToTime,
-} from "../timeUtils";
-
-import {
-  wholeNumber,
-  formatTime,
-  formatDuration,
-  DATA_START,
-  DATA_END,
-} from "../format";
-
 import { friendlyError } from "../errors";
-
-
-const OPEN_TIME = "08:00";
-const CLOSE_TIME = "16:30";
+import { timeToMinutes, minutesToTime } from "../timeUtils";
+import {
+  clockOf, displayName, formatCount, formatDuration, formatTime, inOpeningHours,
+  levelName, readAvailability, wholeNumber, DATA_START, DATA_END, CLOSE_TIME,
+} from "../format";
+import ClockField from "../ClockField";
 
 const CLOSE_MINUTES = timeToMinutes(CLOSE_TIME);
 
-
-function displayName(facility) {
-  return facility?.display_name || "Selected car park";
+/** One hour after the reading, but never past closing. */
+function suggestTarget(timestamp) {
+  return minutesToTime(Math.min(timeToMinutes(clockOf(timestamp)) + 60, CLOSE_MINUTES));
 }
 
-
-function statusInfo(status) {
-
-  const value = (status || "").toLowerCase();
-
-  if (value.includes("full")) {
-    return {
-      cls: "full",
-      word: "Likely full",
-    };
+function FillText({ result, anchorTime }) {
+  const target = levelName(result.full_level);
+  if (result.minutes_until_full === null) {
+    return (
+      <p>
+        From the {formatTime(anchorTime)} reading, it is not expected to
+        get {target} before 4:30 PM. A busy day can still fill it.
+      </p>
+    );
   }
-
-  if (value.includes("limited")) {
-    return {
-      cls: "limited",
-      word: "Only a few spaces left",
-    };
+  if (result.minutes_until_full === 0) {
+    return <p>It was already {target} at {formatTime(anchorTime)}.</p>;
   }
-
-  return {
-    cls: "available",
-    word: "A spot is likely available",
-  };
+  return (
+    <p>
+      It is expected to get {target} about{" "}
+      <strong>{formatDuration(result.minutes_until_full)}</strong> after
+      the {formatTime(anchorTime)} reading, at{" "}
+      {formatTime(timeToMinutes(anchorTime) + result.minutes_until_full)}.
+    </p>
+  );
 }
-
 
 export default function Forecast() {
+  const { askAssistant, username, forecastFor, setForecastFor } = useAuth();
 
-  const { askAssistant, username } = useAuth();
-
+  // Opened from the slot view? Start from that car park, day and reading.
+  const [start] = useState(forecastFor);
+  useEffect(() => { setForecastFor(null); }, [setForecastFor]);
 
   const [facilities, setFacilities] = useState([]);
-
   const [loadingFac, setLoadingFac] = useState(true);
-
-  const [selectedId, setSelectedId] = useState("");
-
-  const [day, setDay] = useState(DATA_START);
-
+  const [selectedId, setSelectedId] = useState(start ? String(start.facilityId) : "");
+  const [day, setDay] = useState(start ? start.day : DATA_START);
 
   const [readings, setReadings] = useState([]);
-
+  const [readingsFor, setReadingsFor] = useState("");
   const [anchorTimestamp, setAnchorTimestamp] = useState("");
+  const [targetTime, setTargetTime] = useState("");
 
-  const [targetTime, setTargetTime] = useState("09:00");
-
-
-  const [loadingReadings, setLoadingReadings] = useState(false);
-
-  const [result, setResult] = useState(null);
-
+  const [answer, setAnswer] = useState(null);
   const [loading, setLoading] = useState(false);
-
   const [error, setError] = useState(null);
 
+  const wanted = `${selectedId}/${day}`;
+  const loadingReadings = readingsFor !== wanted && !error;
 
-  // ---------------------------------------------------------
-  // Load all car parks.
-  // ---------------------------------------------------------
+  function clearAnswer() {
+    setAnswer(null);
+    setError(null);
+  }
 
   useEffect(() => {
-
     apiFetch("/facilities")
-
       .then((data) => {
-
         setFacilities(data);
-
-        if (data.length > 0) {
-
-          setSelectedId(
-            String(data[0].facility_id)
-          );
-
-        }
-
+        if (data.length > 0) setSelectedId((id) => id || String(data[0].facility_id));
       })
-
       .catch((e) => setError(e.message))
-
       .finally(() => setLoadingFac(false));
-
   }, []);
 
-
-  // ---------------------------------------------------------
-  // Load readings for the selected car park and date.
-  // ---------------------------------------------------------
-
+  // Readings for this car park and day.
   useEffect(() => {
-
     if (!selectedId || !day) return undefined;
-
-    let cancelled = false;
-
-    setLoadingReadings(true);
-
-    setReadings([]);
-
-    setAnchorTimestamp("");
-
-    setResult(null);
-
-    setError(null);
-
-
-    const range =
-      `start=${day}T00:00:00&end=${day}T23:59:59`;
-
+    const control = new AbortController();
 
     apiFetch(
-      `/facilities/${selectedId}/occupancy?${range}`
+      `/facilities/${selectedId}/occupancy?start=${day}T00:00:00&end=${day}T23:59:59`,
+      { signal: control.signal },
     )
-
       .then((data) => {
+        // The last reading of the day has nothing after it to forecast.
+        const usable = data.records.filter(
+          (r) => inOpeningHours(r.timestamp) && clockOf(r.timestamp) < CLOSE_TIME);
+        setReadings(usable);
+        setReadingsFor(`${selectedId}/${day}`);
+        setAnswer(null);
+        setError(null);
 
-        if (cancelled) return;
-
-
-        // Use only readings within the documented hours.
-        const daytimeReadings = data.records.filter((record) => {
-
-          const clock = record.timestamp.slice(11, 16);
-
-          return (
-            clock >= OPEN_TIME &&
-            clock <= CLOSE_TIME
-          );
-
-        });
-
-
-        setReadings(daytimeReadings);
-
-
-        // Select the first available reading by default.
-        if (daytimeReadings.length > 0) {
-
-          const firstTimestamp =
-            daytimeReadings[0].timestamp;
-
-          const firstTime =
-            firstTimestamp.slice(11, 16);
-
-          setAnchorTimestamp(firstTimestamp);
-
-
-          // Suggest a target one hour after the anchor.
-          const suggestedTarget = Math.min(
-            timeToMinutes(firstTime) + 60,
-            CLOSE_MINUTES
-          );
-
-          setTargetTime(
-            minutesToTime(suggestedTarget)
-          );
-
-        }
-
+        // Start from the second reading: the first one has no trend behind it.
+        const asked = usable.find((r) => r.timestamp === start?.asOf);
+        const first = asked || usable[1] || usable[0];
+        setAnchorTimestamp(first ? first.timestamp : "");
+        setTargetTime(first ? suggestTarget(first.timestamp) : "");
       })
+      .catch((e) => { if (e.name !== "AbortError") setError(e.message); });
 
-      .catch((e) => {
+    return () => control.abort();
+  }, [selectedId, day, start]);
 
-        if (!cancelled) {
-          setError(e.message);
-        }
-
-      })
-
-      .finally(() => {
-
-        if (!cancelled) {
-          setLoadingReadings(false);
-        }
-
-      });
-
-
-    return () => {
-      cancelled = true;
-    };
-
-  }, [selectedId, day]);
-
-
-  // ---------------------------------------------------------
-  // Selected facility and anchor.
-  // ---------------------------------------------------------
-
-  const facility = facilities.find(
-    (f) => String(f.facility_id) === selectedId
-  );
-
-
-  const anchorRecord = readings.find(
-    (record) => record.timestamp === anchorTimestamp
-  );
-
-
-  const anchorTime = anchorRecord
-    ? anchorRecord.timestamp.slice(11, 16)
-    : "";
-
-
-  // ---------------------------------------------------------
-  // Change the known reading.
-  // ---------------------------------------------------------
-
-  function changeAnchor(event) {
-
-    const nextTimestamp = event.target.value;
-
-    setAnchorTimestamp(nextTimestamp);
-
-    setResult(null);
-
-    setError(null);
-
-
-    const nextTime = nextTimestamp.slice(11, 16);
-
-
-    // Reset the target to one hour after the new anchor.
-    const suggestedTarget = Math.min(
-      timeToMinutes(nextTime) + 60,
-      CLOSE_MINUTES
-    );
-
-
-    setTargetTime(
-      minutesToTime(suggestedTarget)
-    );
-
-  }
-
-
-  // ---------------------------------------------------------
-  // Request forecast.
-  // ---------------------------------------------------------
+  const facility = facilities.find((f) => String(f.facility_id) === selectedId);
+  const anchorTime = anchorTimestamp ? clockOf(anchorTimestamp) : "";
 
   async function check() {
-
-    setResult(null);
-
-    setError(null);
-
-
-    if (
-      !selectedId ||
-      !day ||
-      !anchorRecord ||
-      !targetTime
-    ) {
-
-      setError(
-        "Choose a car park, day, known reading and target time."
-      );
-
+    clearAnswer();
+    if (!anchorTimestamp || !targetTime) {
+      setError("Choose a car park, day, known reading and time.");
       return;
     }
-
-
-    if (day < DATA_START || day > DATA_END) {
-
-      setError(
-        "Choose a day between 4 Oct and 19 Dec 2016."
-      );
-
-      return;
-    }
-
-
     if (targetTime <= anchorTime) {
-
-      setError(
-        "The target time must be later than the known reading time."
-      );
-
+      setError("Choose a time after the known reading.");
       return;
     }
-
-
-    if (
-      targetTime < OPEN_TIME ||
-      targetTime > CLOSE_TIME
-    ) {
-
-      setError(
-        "Choose a target time between 8:00 AM and 4:30 PM."
-      );
-
-      return;
-    }
-
 
     setLoading(true);
-
-
+    const base = `/facilities/${selectedId}/availability?at=${day}T${targetTime}:00`;
     try {
-
-      const at = `${day}T${targetTime}:00`;
-
-      const asOf = anchorTimestamp;
-
-
-      const query =
-        `at=${encodeURIComponent(at)}` +
-        `&as_of=${encodeURIComponent(asOf)}`;
-
-
-      const data = await apiFetch(
-        `/facilities/${selectedId}/availability?${query}`
-      );
-
-
-      setResult(data);
-
-
+      // The forecast uses only what was known at the reading. The second call
+      // uses the whole day's readings, so the two can be compared.
+      const [forecast, recorded] = await Promise.all([
+        apiFetch(`${base}&as_of=${encodeURIComponent(anchorTimestamp)}`),
+        apiFetch(base).catch(() => null),
+      ]);
+      setAnswer({
+        ...forecast,
+        ...readAvailability(forecast),
+        recorded: recorded?.source === "interpolated" ? readAvailability(recorded) : null,
+      });
     } catch (e) {
-
       setError(e.message);
-
     } finally {
-
       setLoading(false);
-
     }
-
   }
 
+  if (loadingFac) return <p className="loading">Loading car parks</p>;
 
-  if (loadingFac) {
-
-    return (
-      <p className="loading">
-        Loading car parks…
-      </p>
-    );
-
-  }
-
-
-  // ---------------------------------------------------------
-  // Prepare result display.
-  // ---------------------------------------------------------
-
-  const badge = result
-    ? statusInfo(result.status)
-    : null;
-
-
-  const cars = result
-    ? wholeNumber(result.predicted_occupancy)
-    : 0;
-
-
-  const free = result && facility
-
-    ? Math.max(
-        0,
-        wholeNumber(
-          facility.capacity - result.predicted_occupancy
-        )
-      )
-
-    : 0;
-
-
-  const selectedName = displayName(facility);
-
-
-  // ---------------------------------------------------------
-  // UI.
-  // ---------------------------------------------------------
+  // A straight line from the day's first reading is flat. That is missing
+  // information, not a prediction that spaces will stay free.
+  const noTrend = answer && answer.source !== "model"
+    && readings[0]?.timestamp === anchorTimestamp;
 
   return (
-
-    <div className="card">
-
-      <h2>Will I get a spot?</h2>
-
-      <p className="help">
-        Explore a same-day estimate using historical readings
-        from 4 Oct to 19 Dec 2016. This is not live parking availability.
-      </p>
-
-
-      <div className="form-row">
-
-        {/* Car park */}
-
-        <label>
-          Car park
-
-          <select
-            value={selectedId}
-            onChange={(e) => {
-
-              setSelectedId(e.target.value);
-
-              setResult(null);
-
-              setError(null);
-
-            }}
-          >
-
-            {facilities.map((item) => (
-
-              <option
-                key={item.facility_id}
-                value={item.facility_id}
-              >
-
-                {displayName(item)} ({item.capacity} spaces)
-
-              </option>
-
-            ))}
-
-          </select>
-
-        </label>
-
-
-        {/* Selected date */}
-
-        <label>
-          Day
-
-          <input
-            type="date"
-            min={DATA_START}
-            max={DATA_END}
-            value={day}
-            onChange={(e) => {
-
-              setDay(e.target.value);
-
-              setResult(null);
-
-              setError(null);
-
-            }}
-          />
-
-        </label>
-
-
-        {/* Actual historical reading */}
-
-        <label>
-          Known reading (as of)
-
-          <select
-            value={anchorTimestamp}
-            onChange={changeAnchor}
-            disabled={
-              loadingReadings ||
-              readings.length === 0
-            }
-          >
-
-            {readings.map((record) => (
-
-              <option
-                key={record.timestamp}
-                value={record.timestamp}
-              >
-
-                {formatTime(
-                  record.timestamp.slice(11, 16)
-                )}
-
-                {" — "}
-
-                {wholeNumber(record.occupied_spaces)} cars
-
-              </option>
-
-            ))}
-
-          </select>
-
-        </label>
-
-
-        {/* Future target time */}
-
-        <label>
-          Predict occupancy at
-
-          <input
-            type="time"
-            min={anchorTime || OPEN_TIME}
-            max={CLOSE_TIME}
-            value={targetTime}
-            onChange={(e) => {
-
-              setTargetTime(e.target.value);
-
-              setResult(null);
-
-              setError(null);
-
-            }}
-          />
-
-        </label>
-
-
-        <button
-          className="btn"
-          onClick={check}
-          disabled={
-            loading ||
-            loadingReadings ||
-            readings.length === 0
-          }
-        >
-
-          {loading ? "Checking…" : "Check forecast"}
-
-        </button>
-
-      </div>
-
-
-      {/* Loading state */}
-
-      {loadingReadings && (
-
-        <p className="hint">
-          Loading readings for this day…
+    <>
+      <h1>Will there be space later?</h1>
+      <div className="card">
+        <p className="help">
+          Pick a recorded reading from 4 Oct to 19 Dec 2016, then a later time that day.
+          This is not live availability.
         </p>
 
-      )}
+        <div className="form-row">
+          <label>
+            Car park
+            <select value={selectedId}
+                    onChange={(e) => { setSelectedId(e.target.value); clearAnswer(); }}>
+              {facilities.map((f) => (
+                <option key={f.facility_id} value={f.facility_id}>
+                  {displayName(f)} ({formatCount(f.capacity)} spaces)
+                </option>
+              ))}
+            </select>
+          </label>
 
+          <label>
+            Day
+            <input type="date" min={DATA_START} max={DATA_END} value={day}
+                   onChange={(e) => {
+                     if (e.target.value) { setDay(e.target.value); clearAnswer(); }
+                   }} />
+          </label>
 
-      {/* No available readings */}
+          <label>
+            Known reading
+            <select value={anchorTimestamp} disabled={loadingReadings || readings.length === 0}
+                    onChange={(e) => {
+                      setAnchorTimestamp(e.target.value);
+                      setTargetTime(suggestTarget(e.target.value));
+                      clearAnswer();
+                    }}>
+              {readings.map((r) => (
+                <option key={r.timestamp} value={r.timestamp}>
+                  {formatTime(clockOf(r.timestamp))}, {formatCount(wholeNumber(r.occupied_spaces))} cars
+                </option>
+              ))}
+            </select>
+          </label>
 
-      {!loadingReadings &&
-        readings.length === 0 &&
-        !error && (
+          <ClockField
+            label="Forecast for" value={targetTime}
+            min={anchorTime ? minutesToTime(timeToMinutes(anchorTime) + 1) : undefined}
+            disabled={loadingReadings || readings.length === 0}
+            onChange={(value) => { setTargetTime(value); clearAnswer(); }}
+          />
 
+          <button type="button" className="btn" onClick={check}
+                  disabled={loading || loadingReadings || readings.length === 0}>
+            {loading ? "Checking" : "Check forecast"}
+          </button>
+        </div>
+
+        {loadingReadings && <p className="hint">Loading readings for this day</p>}
+
+        {!loadingReadings && readings.length === 0 && !error && (
           <div className="notice">
-
-            No readings during 8:00 AM–4:30 PM
-            for this car park on that day.
+            No readings for {displayName(facility)} on this day between 8:00 AM and 4:30 PM.
             Try another day.
-
           </div>
-
         )}
 
+        {error && <div className="result error">{friendlyError(error)}</div>}
 
-      {/* Errors */}
-
-      {error && (
-
-        <div className="result error">
-          {friendlyError(error)}
-        </div>
-
-      )}
-
-
-      {/* Forecast result */}
-
-      {result && (
-
-        <div className="result">
-
-          <span className={`badge ${badge.cls}`}>
-            {badge.word}
-          </span>
-
-
-          <div className="big">
-            {free} of {result.capacity} spaces free
+        {noTrend && (
+          <div className="result">
+            <span className="badge unknown">Too early to tell</span>
+            <p>
+              {formatTime(anchorTime)} is the first reading of the day, so there is no trend
+              to follow yet. Choose a later known reading.
+            </p>
           </div>
+        )}
 
+        {answer && !noTrend && (
+          <div className="result">
+            <span className={`badge ${answer.level}`}>{answer.word}</span>
 
-          <p>
-
-            Estimated occupancy at{" "}
-            {formatTime(targetTime)}:
-
-            {" "}
-
-            <strong>
-              {cars} cars
-            </strong>.
-
-          </p>
-
-
-          <p>
-
-            {result.minutes_until_full != null
-
-              ? <>
-
-                  From the known reading at{" "}
-                  {formatTime(anchorTime)}, the estimate
-                  reaches capacity in{" "}
-
-                  <strong>
-                    {formatDuration(result.minutes_until_full)}
-                  </strong>
-
-                  , before 4:30 PM.
-
-                </>
-
-              : "The estimate does not reach capacity before 4:30 PM."
-
-            }
-
-          </p>
-
-
-          <p className="hint">
-
-            {result.source === "interpolated"
-
-              ? "Based on recorded readings from the selected day."
-
-              : result.source === "model"
-
-                ? "Based on the trained forecasting model."
-
-                : "Based on the current straight-line placeholder; the trained ML model is not connected yet."
-
-            }
-
-          </p>
-
-
-          <button
-            className="btn secondary"
-            onClick={() => askAssistant(
-
-              `Explain simply: ${selectedName} on ${day}, ` +
-
-              `using the reading at ${formatTime(anchorTime)}, ` +
-
-              `was estimated to have ${cars} cars at ` +
-
-              `${formatTime(targetTime)} and ${free} spaces free.`
-
-            )}
-          >
-
-            Ask the assistant about this
-
-          </button>
-
-
-          {!username && (
-
-            <div className="hint">
-              Log in to use the assistant.
+            <div className="big">
+              About {formatCount(answer.free)} of {formatCount(answer.capacity)} spaces free
+              at {formatTime(targetTime)}
             </div>
 
-          )}
+            <p>That is {formatCount(answer.taken)} cars parked.</p>
+            <FillText result={answer} anchorTime={anchorTime} />
 
-        </div>
+            {answer.recorded && (
+              <p>
+                The readings from that day show{" "}
+                <strong>{formatCount(answer.recorded.taken)} cars</strong> at this time,
+                so the forecast was {Math.abs(answer.recorded.taken - answer.taken) === 0
+                  ? "exact"
+                  : `off by ${formatCount(Math.abs(answer.recorded.taken - answer.taken))}`}.
+              </p>
+            )}
 
-      )}
+            <p className="hint">
+              {answer.source === "model"
+                ? `From the trained model. On days it had never seen, it missed by about ${
+                    formatCount(Math.round(answer.typical_error))} cars at this distance.`
+                : "A straight line through the last two readings. The trained model does not cover this car park."}
+            </p>
 
-    </div>
-
+            <button type="button" className="btn secondary" onClick={() => askAssistant(
+              `Explain simply: ${displayName(facility)} on ${day}, using the reading at ` +
+              `${formatTime(anchorTime)}, was estimated to have ${answer.taken} cars at ` +
+              `${formatTime(targetTime)} and ${answer.free} spaces free.`)}>
+              Ask the assistant about this
+            </button>
+            {!username && <p className="hint">You need to sign in to use the assistant.</p>}
+          </div>
+        )}
+      </div>
+    </>
   );
-
 }

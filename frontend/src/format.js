@@ -5,6 +5,69 @@ import { timeToMinutes, minutesToTime } from "./timeUtils";
 export const DATA_START = "2016-10-04";
 export const DATA_END = "2016-12-19";
 
+// Same window as the backend
+export const OPEN_TIME = "08:00";
+export const CLOSE_TIME = "16:30";
+
+// Seconds matter: the backend rejects a reading taken at 16:30:35.
+export function inOpeningHours(timestamp) {
+  const clock = timestamp.slice(11, 19);
+  return clock >= `${OPEN_TIME}:00` && clock <= `${CLOSE_TIME}:00`;
+}
+
+export function clockOf(timestamp) {
+  return timestamp.slice(11, 16);
+}
+
+export function displayName(facility) {
+  return facility?.display_name || "Selected car park";
+}
+
+export function formatCount(value) {
+  return value.toLocaleString("en-GB");
+}
+
+export function formatDay(day) {
+  return new Date(`${day}T00:00:00`).toLocaleDateString("en-GB", {
+    weekday: "short", day: "numeric", month: "short", year: "numeric",
+  });
+}
+
+/**
+ * Turn an /availability answer into whole spaces and one matching status.
+ *
+ * Free spaces are rounded down and the rest counts as taken, so the two
+ * always add up and a third of a space is never shown as a free one.
+ * `estimate` is true when the number is a forecast, not based on readings
+ * from both sides of the chosen time.
+ */
+export function readAvailability(data) {
+  const free = Math.max(0, wholeNumber(data.spaces_left));
+  const taken = data.capacity - free;
+  const estimate = data.source !== "interpolated";
+  const status = data.status || "";
+
+  let level = "available";
+  if (free === 0 || status.includes("full")) level = "full";
+  else if (status.includes("limited")) level = "limited";
+
+  const words = estimate
+    ? { available: "Likely has space", limited: "Likely only a few left", full: "Likely full or nearly full" }
+    : { available: "Has space", limited: "Nearly full", full: "Full" };
+
+  return {
+    free, taken, estimate, level,
+    word: words[level],
+    capacity: data.capacity,
+    percent: Math.floor((taken / data.capacity) * 100),
+  };
+}
+
+// 0.95 -> "95% full", 1 -> "full"
+export function levelName(level) {
+  return level < 1 ? `${Math.round(level * 100)}% full` : "full";
+}
+
 // 1499.6 -> 1499 (the tiny 1e-9 stops 119.9999999 showing as 119)
 export function wholeNumber(value) {
   return Math.sign(value) * Math.floor(Math.abs(value) + 1e-9);

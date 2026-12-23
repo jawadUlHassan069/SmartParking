@@ -96,9 +96,7 @@ export default function LoginForm({ notice }) {
       <p className="hint" style={{ marginTop: "0.75rem", textAlign: "center" }}>
         {isSignup ? "Already have an account? " : "New here? "}
         <button type="button"
-                onClick={() => { setMode(isSignup ? "signin" : "signup"); setError(null); }}
-                style={{ background: "none", border: "none", color: "#0f3460",
-                         textDecoration: "underline", cursor: "pointer", padding: 0 }}>
+                onClick={() => { setMode(isSignup ? "signin" : "signup"); setError(null); }} className="link-btn">
           {isSignup ? "Sign in instead" : "Create an account"}
         </button>
       </p>

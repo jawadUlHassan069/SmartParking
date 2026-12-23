@@ -10,7 +10,7 @@
  * live countdown when locked, plus Log out and Refresh buttons.
  */
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useAuth } from "../AuthContext";
 import { API_BASE } from "../api";
 import { friendlyError } from "../errors";
@@ -23,10 +23,10 @@ function strengthOf(pw) {
   if (pw.length >= 10) score++;
   if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score++;
   if (/\d/.test(pw)) score++;
-  if (score <= 1) return { label: "Weak", color: "#c0392b" };
-  if (score <= 2) return { label: "Fair", color: "#e67e22" };
-  if (score <= 3) return { label: "Good", color: "#856404" };
-  return { label: "Strong", color: "#155724" };
+  if (score <= 1) return { label: "Weak", color: "#a3231b" };
+  if (score <= 2) return { label: "Fair", color: "#8a4b00" };
+  if (score <= 3) return { label: "Good", color: "#6b5200" };
+  return { label: "Strong", color: "#1f5c36" };
 }
 
 // ── Sign-in / sign-up form (right column) ────────────────────────────────────
@@ -116,9 +116,7 @@ function SignInForm() {
 
       <label style={{ display: "block", marginBottom: "0.6rem" }}>Password
         <span style={{ float: "right", fontSize: "0.8rem" }}>
-          <button type="button" onClick={() => setShowPw(!showPw)}
-                  style={{ background: "none", border: "none", color: "#0f3460",
-                           textDecoration: "underline", cursor: "pointer", padding: 0 }}>
+          <button type="button" onClick={() => setShowPw(!showPw)} className="link-btn">
             {showPw ? "Hide" : "Show"}
           </button>
         </span>
@@ -153,9 +151,7 @@ function SignInForm() {
       <p className="hint" style={{ marginTop: "0.75rem", textAlign: "center" }}>
         {isSignup ? "Already have an account? " : "New here? "}
         <button type="button"
-                onClick={() => { setMode(isSignup ? "signin" : "signup"); setError(null); setConfirm(""); }}
-                style={{ background: "none", border: "none", color: "#0f3460",
-                         textDecoration: "underline", cursor: "pointer", padding: 0 }}>
+                onClick={() => { setMode(isSignup ? "signin" : "signup"); setError(null); setConfirm(""); }} className="link-btn">
           {isSignup ? "Sign in instead" : "Create an account"}
         </button>
       </p>
@@ -169,7 +165,7 @@ function GuardSummary({ token }) {
   const [guard, setGuard]     = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError]     = useState(null);
-  const [nowTs, setNowTs]     = useState(Date.now());
+  const [secondsLeft, setSecondsLeft] = useState(0);
 
   async function refresh() {
     setLoading(true); setError(null);
@@ -178,8 +174,10 @@ function GuardSummary({ token }) {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok) setGuard(data);
-      else setError(friendlyError(data.detail || data.error));
+      if (res.ok) {
+        setGuard(data);
+        setSecondsLeft(data.locked ? data.retry_after_seconds : 0);
+      } else setError(friendlyError(data.detail || data.error));
     } catch {
       setError("Can't reach the server.");
     } finally {
@@ -190,33 +188,30 @@ function GuardSummary({ token }) {
   // Load automatically when the page opens while signed in.
   useEffect(() => { refresh(); }, []);
 
-  // Live countdown while locked: tick once a second.
-  const timerRef = useRef(null);
+  // Live countdown while locked. It counts to a fixed moment, so it stays
+  // right even if the browser slows the timer down in a background tab.
   useEffect(() => {
-    if (guard?.locked) {
-      timerRef.current = setInterval(() => setNowTs(Date.now()), 1000);
-    }
-    return () => clearInterval(timerRef.current);
-  }, [guard?.locked]);
+    if (!guard?.locked) return undefined;
+    const until = Date.now() + guard.retry_after_seconds * 1000;
+    const timer = setInterval(() => {
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      setSecondsLeft(left);
+      if (left === 0) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [guard]);
 
   if (loading) return <p className="loading">Checking your sign-in activity…</p>;
   if (error)   return <div className="result error">{error}</div>;
 
-  const locked   = guard.locked;
+  const locked   = guard.locked && secondsLeft > 0;
   const summary  = locked
     ? { text: "Locked — too many failed sign-ins", cls: "full" }
     : guard.score >= 1.5 || guard.rapid_attempts
       ? { text: "Be careful — unusual sign-in attempts", cls: "limited" }
       : { text: "All good", cls: "available" };
 
-  // Live countdown text from retry_after_seconds.
-  let retryText = "No wait";
-  if (locked && guard.retry_after_seconds > 0) {
-    const remain = Math.max(0, guard.retry_after_seconds - Math.floor((Date.now() - nowTs) / 1000) * 0);
-    const mins = Math.floor(guard.retry_after_seconds / 60);
-    const secs = Math.round(guard.retry_after_seconds % 60);
-    retryText = `Locked: try again in ${mins} min ${secs} s`;
-  }
+  const retryText = `Locked: try again in ${Math.floor(secondsLeft / 60)} min ${secondsLeft % 60} s`;
 
   return (
     <div className="result">
@@ -224,36 +219,36 @@ function GuardSummary({ token }) {
         {summary.text}
       </span>
 
-      <table style={{ borderCollapse: "collapse", width: "100%", fontSize: "0.9rem" }}>
+      <table className="guard-table">
         <tbody>
           <tr>
-            <td style={{ padding: "0.35rem 0.5rem", color: "#555" }}>Recent failed sign-ins</td>
-            <td style={{ padding: "0.35rem 0.5rem" }}>
+            <td>Recent failed sign-ins</td>
+            <td>
               <strong>{guard.score.toFixed(1)}</strong> (weighting fades over time)
             </td>
           </tr>
-          <tr style={{ background: "#fafafa" }}>
-            <td style={{ padding: "0.35rem 0.5rem", color: "#555" }}>How fast attempts are coming in</td>
-            <td style={{ padding: "0.35rem 0.5rem" }}>
+          <tr>
+            <td>How fast attempts are coming in</td>
+            <td>
               <strong>{guard.rapid_attempts ? "Unusually fast" : "Normal"}</strong>
             </td>
           </tr>
           <tr>
-            <td style={{ padding: "0.35rem 0.5rem", color: "#555" }}>Wait before next attempt</td>
-            <td style={{ padding: "0.35rem 0.5rem" }}>
+            <td>Wait before next attempt</td>
+            <td>
               <strong>{locked ? retryText : (guard.delay_seconds > 0 ? `${Math.round(guard.delay_seconds)} second(s)` : "No wait")}</strong>
             </td>
           </tr>
-          <tr style={{ background: "#fafafa" }}>
-            <td style={{ padding: "0.35rem 0.5rem", color: "#555" }}>Account status</td>
-            <td style={{ padding: "0.35rem 0.5rem" }}>
+          <tr>
+            <td>Account status</td>
+            <td>
               <strong>{locked ? retryText : "Open"}</strong>
             </td>
           </tr>
           <tr>
-            <td style={{ padding: "0.35rem 0.5rem", color: "#555" }}>Failed sign-ins in the last hour</td>
-            <td style={{ padding: "0.35rem 0.5rem" }}>
-              <strong>{Math.round(guard.load_attempt_min)}</strong>
+            <td>Failed sign-in load, all accounts</td>
+            <td>
+              <strong>{guard.load_attempt_min.toFixed(1)}</strong> (area under the last hour's graph)
             </td>
           </tr>
         </tbody>
@@ -273,9 +268,7 @@ function HowDoesThisWork() {
   const [open, setOpen] = useState(false);
   return (
     <div style={{ marginTop: "0.6rem", fontSize: "0.85rem" }}>
-      <button type="button" onClick={() => setOpen(!open)}
-              style={{ background: "none", border: "none", color: "#0f3460",
-                       textDecoration: "underline", cursor: "pointer", padding: 0 }}>
+      <button type="button" onClick={() => setOpen(!open)} className="link-btn">
         {open ? "Hide" : "How does this work?"}
       </button>
       {open && (

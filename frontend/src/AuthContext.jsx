@@ -25,11 +25,15 @@ export function AuthProvider({ children }) {
   const [username, setUsername] = useState(null);
 
   // Which tab is shown. Kept here so any tab can navigate.
-  const [activeTab, setActiveTab] = useState("calculator");
+  const [activeTab, setActiveTab] = useState("facilities");
 
   // A question another tab wants pre-filled in the Assistant chat input.
   // Never sent automatically — the user still presses Send.
   const [chatDraft, setChatDraft] = useState("");
+
+  // A reading the slot view wants opened in the Forecast tab:
+  // { facilityId, day, asOf } or null.
+  const [forecastFor, setForecastFor] = useState(null);
 
   function login(accessToken, user) {
     setToken(accessToken);
@@ -47,10 +51,17 @@ export function AuthProvider({ children }) {
     setActiveTab("assistant");
   }
 
+  /** Open the Forecast tab starting from one reading. */
+  function openForecast(start) {
+    setForecastFor(start);
+    setActiveTab("forecast");
+  }
+
   return (
     <AuthContext.Provider value={{
       token, username, login, logout,
       activeTab, setActiveTab, chatDraft, setChatDraft, askAssistant,
+      forecastFor, setForecastFor, openForecast,
     }}>
       {children}
     </AuthContext.Provider>
