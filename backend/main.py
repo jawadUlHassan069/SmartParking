@@ -1,21 +1,22 @@
 """
 SmartPark REST API.
 
-Thin layer between HTTP and the project's logic modules.
-Numerical calculations are performed by na_engine.py.
-Forecasting is delegated to forecast.py.
+Responsibilities:
+- Expose the numerical-analysis calculator endpoints.
+- Retrieve historical parking records.
+- Calculate historical rates, peaks and utilization.
+- Call the ML forecast service for future occupancy.
+- Use the Numerical Analysis Engine for interpolation and bisection.
+- Preserve existing authentication and LangGraph chat functionality.
 
-Historical-data rules:
-- The user-facing operating window is 08:00 to 16:30.
-- No calculation may join readings from different calendar dates.
-- No backward extrapolation or overnight forecasting is allowed.
-- The database retains the original UCI SystemCodeNumber.
-- The frontend receives friendly Car Park display names.
+All numerical calculations remain in na_engine.py or forecast.py.
 """
 
 from contextlib import asynccontextmanager
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Optional
+import json
+import logging
 
 from fastapi import (
     Depends,
@@ -24,41 +25,45 @@ from fastapi import (
     Query,
     Request,
 )
+
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 import na_engine as na
 
-from db import get_session, create_all_tables
+from db import (
+    create_all_tables,
+    get_session,
+)
 
 from forecast import (
-    get_forecast_function,
-    _to_minutes,
-    STATUS_LIMITED_THRESHOLD,
+    CLOSING_TIME,
+    OPENING_TIME,
     STATUS_FULL_THRESHOLD,
+    STATUS_LIMITED_THRESHOLD,
+    _to_minutes,
+    get_forecast_function,
+    validate_operating_time,
 )
 
 import auth_routes
+
 from auth_routes import router as auth_router
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# CONFIGURATION
-# ═══════════════════════════════════════════════════════════════════════════
-
-OPENING_TIME = time(8, 0)
-CLOSING_TIME = time(16, 30)
+logger = logging.getLogger("smartpark.api")
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # APPLICATION STARTUP
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Create all database tables when the server starts."""
+    """Create missing database tables at application startup."""
 
     create_all_tables()
 
@@ -71,13 +76,13 @@ app = FastAPI(
 )
 
 
-# Register authentication routes.
+# Existing authentication routes.
 app.include_router(auth_router)
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # CORS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 app.add_middleware(
     CORSMiddleware,
@@ -90,9 +95,9 @@ app.add_middleware(
 )
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # ERROR HANDLING
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @app.exception_handler(ValueError)
 async def value_error_handler(
@@ -101,16 +106,18 @@ async def value_error_handler(
 ):
     return JSONResponse(
         status_code=400,
-        content={"error": str(exc)},
+        content={
+            "error": str(exc)
+        },
     )
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # REQUEST MODELS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 class PointsBody(BaseModel):
-    """Request body for peaks and utilization endpoints."""
+    """Request body for peak detection and utilization."""
 
     times: list[float]
     values: list[float]
@@ -121,19 +128,18 @@ class ChatBody(BaseModel):
     message: str
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # SHARED HELPERS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
-def _parse_datetime(value: str, field_name: str) -> datetime:
-    """
-    Parse an ISO datetime.
-
-    The dataset and current API use timezone-naive timestamps.
-    Offset-aware values are rejected to avoid mixing timezones.
-    """
+def _parse_datetime(
+    value: str,
+    field_name: str,
+) -> datetime:
+    """Parse an ISO datetime and reject timezone-aware values."""
 
     try:
+
         parsed = datetime.fromisoformat(value)
 
     except (TypeError, ValueError) as exc:
@@ -144,12 +150,16 @@ def _parse_datetime(value: str, field_name: str) -> datetime:
         ) from exc
 
 
-    if parsed.tzinfo is not None:
+    if (
+        parsed.tzinfo is not None
+        and parsed.utcoffset() is not None
+    ):
 
         raise HTTPException(
             status_code=400,
-            detail=f"{field_name} must not include a timezone offset.",
+            detail=f"{field_name} must be timezone-naive.",
         )
+
 
     return parsed
 
@@ -161,6 +171,7 @@ def _parse_range_datetime(
 ) -> datetime:
     """
     Accept either:
+
         YYYY-MM-DD
         YYYY-MM-DDTHH:MM:SS
 
@@ -170,17 +181,12 @@ def _parse_range_datetime(
     if len(value) == 10:
 
         try:
-            selected_day = date.fromisoformat(value)
 
-            if is_end:
-                return datetime.combine(
-                    selected_day,
-                    time.max,
-                )
+            selected_date = date.fromisoformat(value)
 
             return datetime.combine(
-                selected_day,
-                time.min,
+                selected_date,
+                time.max if is_end else time.min,
             )
 
         except ValueError as exc:
@@ -191,38 +197,13 @@ def _parse_range_datetime(
             ) from exc
 
 
-    return _parse_datetime(value, field_name)
+    return _parse_datetime(
+        value,
+        field_name,
+    )
 
 
-def _validate_operating_time(
-    value: datetime,
-    field_name: str,
-):
-    """Reject times outside the documented operating window."""
-
-    if value.time() < OPENING_TIME:
-
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"{field_name} is before the "
-                "08:00 AM opening time."
-            ),
-        )
-
-
-    if value.time() > CLOSING_TIME:
-
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"{field_name} is after the "
-                "04:30 PM closing time."
-            ),
-        )
-
-
-def _get_facility_or_404(
+def _facility_or_404(
     session: Session,
     facility_id: int,
 ):
@@ -242,6 +223,15 @@ def _get_facility_or_404(
             detail="Facility not found",
         )
 
+
+    if facility.capacity <= 0:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Facility capacity must be greater than zero.",
+        )
+
+
     return facility
 
 
@@ -251,9 +241,9 @@ def _day_records(
     selected_day: date,
 ):
     """
-    Retrieve one facility's readings for one calendar day.
+    Retrieve readings for one facility on one calendar day.
 
-    Only readings within 08:00-16:30 are returned.
+    Only the documented operating window is included.
     """
 
     from models import OccupancyRecord
@@ -283,128 +273,272 @@ def _day_records(
     )
 
 
-def _get_anchor_record(
+def _latest_daytime_record(
     session: Session,
     facility_id: int,
-    anchor_time: datetime,
+    selected_day: date | None = None,
 ):
-    """
-    Verify that the forecast anchor is an actual recorded reading.
-
-    Returns:
-        (anchor_record, all_records_for_that_day)
-    """
-
-    _validate_operating_time(
-        anchor_time,
-        "Known reading time",
-    )
-
-    records = _day_records(
-        session,
-        facility_id,
-        anchor_time.date(),
-    )
-
-
-    for record in records:
-
-        if record.timestamp == anchor_time:
-
-            return record, records
-
-
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            "The known reading time must match an actual "
-            "recorded reading for the selected car park and day."
-        ),
-    )
-
-
-def _latest_valid_reading(
-    session: Session,
-    facility_id: int,
-):
-    """
-    Return the latest recorded reading within operating hours.
-
-    Used when an endpoint is called without an explicit date.
-    """
+    """Find the latest available observation within operating hours."""
 
     from models import OccupancyRecord
 
-    records = (
-        session.query(OccupancyRecord)
-        .filter(
-            OccupancyRecord.facility_id == facility_id
+    query = session.query(OccupancyRecord).filter(
+        OccupancyRecord.facility_id == facility_id
+    )
+
+
+    if selected_day is not None:
+
+        query = query.filter(
+            OccupancyRecord.timestamp >= datetime.combine(
+                selected_day,
+                OPENING_TIME,
+            ),
+
+            OccupancyRecord.timestamp <= datetime.combine(
+                selected_day,
+                CLOSING_TIME,
+            ),
         )
-        .order_by(
+
+
+    records = (
+        query.order_by(
             OccupancyRecord.timestamp.desc()
         )
         .all()
     )
 
 
-    for record in records:
-
-        if (
-            OPENING_TIME
+    return next(
+        (
+            record
+            for record in records
+            if OPENING_TIME
             <= record.timestamp.time()
             <= CLOSING_TIME
-        ):
-
-            return record
-
-
-    return None
+        ),
+        None,
+    )
 
 
-def _minutes_until_full(
-    facility_id: int,
-    capacity: float,
-    anchor_time: datetime,
+def _require_anchor_record(
     session: Session,
+    facility_id: int,
+    anchor: datetime,
 ):
     """
-    Search for the time-to-capacity root.
-
-    The search window ends at 16:30 on the anchor's date.
+    Verify that the selected anchor exactly matches
+    a recorded observation.
     """
 
-    forecast, _source = get_forecast_function(
-        facility_id,
-        anchor_time,
+    validate_operating_time(
+        anchor,
+        "Known reading time",
+    )
+
+    from models import OccupancyRecord
+
+    record = (
+        session.query(OccupancyRecord)
+        .filter(
+            OccupancyRecord.facility_id == facility_id,
+            OccupancyRecord.timestamp == anchor,
+        )
+        .first()
+    )
+
+
+    if record is None:
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Known reading time must match an actual "
+                "recorded reading for this car park."
+            ),
+        )
+
+
+    return record
+
+
+def _resolve_anchor(
+    session: Session,
+    facility_id: int,
+    target: datetime | None = None,
+    as_of: str | None = None,
+):
+    """
+    Resolve the forecast anchor.
+
+    If as_of is supplied:
+        Require an actual reading on the target's date.
+
+    If only target is supplied:
+        Use the latest actual reading at or before target.
+
+    If neither is supplied:
+        Use the latest daytime reading in the database.
+    """
+
+    if as_of:
+
+        anchor = _parse_datetime(
+            as_of,
+            "as_of",
+        )
+
+
+        if (
+            target is not None
+            and anchor.date() != target.date()
+        ):
+
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Target and known reading must be "
+                    "on the same calendar day."
+                ),
+            )
+
+
+        return _require_anchor_record(
+            session,
+            facility_id,
+            anchor,
+        )
+
+
+    if target is not None:
+
+        records = _day_records(
+            session,
+            facility_id,
+            target.date(),
+        )
+
+        earlier = [
+            record
+            for record in records
+            if record.timestamp <= target
+        ]
+
+
+        if not earlier:
+
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "No recorded reading exists at or before "
+                    "the requested time on that day."
+                ),
+            )
+
+
+        return earlier[-1]
+
+
+    latest = _latest_daytime_record(
         session,
+        facility_id,
+    )
+
+    if latest is None:
+
+        raise HTTPException(
+            status_code=400,
+            detail="No daytime readings exist for this facility.",
+        )
+
+
+    return latest
+
+
+def _time_to_full(
+    forecast,
+    capacity: float,
+):
+    """
+    Find the time when predicted occupancy reaches capacity.
+
+    Bisection is restricted to the available forecast curve.
+    """
+
+    if forecast(0.0) >= capacity:
+        return 0.0
+
+
+    window = float(
+        getattr(
+            forecast,
+            "max_horizon_minutes",
+            0.0,
+        )
     )
 
 
-    closing_datetime = datetime.combine(
-        anchor_time.date(),
-        CLOSING_TIME,
-    )
-
-
-    remaining_minutes = max(
-        0.0,
-        _to_minutes(closing_datetime)
-        - _to_minutes(anchor_time),
-    )
+    if window <= 0:
+        return None
 
 
     return na.time_to_capacity(
         forecast,
         capacity,
         t_start=0.0,
-        t_end=remaining_minutes,
+        t_end=window,
     )
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+def _availability_status(
+    capacity: float,
+    predicted_occupancy: float,
+):
+    """Calculate displayed occupancy, spaces remaining and status."""
+
+    predicted = max(
+        0.0,
+        min(
+            float(capacity),
+            float(predicted_occupancy),
+        ),
+    )
+
+
+    spaces_left = max(
+        0.0,
+        float(capacity) - predicted,
+    )
+
+
+    fraction_left = (
+        spaces_left / capacity
+        if capacity > 0
+        else 0.0
+    )
+
+
+    if spaces_left <= STATUS_FULL_THRESHOLD * capacity:
+
+        status = "likely full"
+
+    elif fraction_left <= STATUS_LIMITED_THRESHOLD:
+
+        status = "limited"
+
+    else:
+
+        status = "likely available"
+
+
+    return predicted, spaces_left, status
+
+
+# ============================================================
 # SECTION 1: BASIC NUMERICAL CALCULATOR ENDPOINTS
-# These endpoints do not need the database.
-# ═══════════════════════════════════════════════════════════════════════════
+# No database required.
+# ============================================================
 
 @app.get("/interpolate")
 def interpolate(
@@ -451,6 +585,7 @@ def rate(
         else "steady"
     )
 
+
     return {
         "rate_per_minute": result,
         "trend": trend,
@@ -459,7 +594,7 @@ def rate(
 
 @app.post("/peaks")
 def peaks(body: PointsBody):
-    """Find positive-to-negative rate changes (Lab 8)."""
+    """Identify positive-to-negative rate changes (Lab 8)."""
 
     if len(body.times) != len(body.values):
 
@@ -473,7 +608,7 @@ def peaks(body: PointsBody):
 
         raise HTTPException(
             status_code=400,
-            detail="At least 3 readings are needed to detect a peak.",
+            detail="At least 3 readings are required to detect a peak.",
         )
 
 
@@ -484,7 +619,7 @@ def peaks(body: PointsBody):
 
         raise HTTPException(
             status_code=400,
-            detail="Times must be in strictly increasing order.",
+            detail="Times must be strictly increasing.",
         )
 
 
@@ -498,7 +633,7 @@ def peaks(body: PointsBody):
 
 @app.post("/utilization")
 def utilization(body: PointsBody):
-    """Calculate accumulated utilization (Lab 10)."""
+    """Calculate accumulated utilization using the trapezoidal rule."""
 
     if len(body.times) != len(body.values):
 
@@ -512,7 +647,7 @@ def utilization(body: PointsBody):
 
         raise HTTPException(
             status_code=400,
-            detail="At least 2 readings are needed to calculate utilization.",
+            detail="At least 2 readings are required for utilization.",
         )
 
 
@@ -523,7 +658,7 @@ def utilization(body: PointsBody):
 
         raise HTTPException(
             status_code=400,
-            detail="Times must be in strictly increasing order.",
+            detail="Times must be strictly increasing.",
         )
 
 
@@ -541,6 +676,7 @@ def utilization(body: PointsBody):
         body.max_gap,
     )
 
+
     return {
         "space_minutes": space_minutes,
         "space_hours": space_minutes / 60.0,
@@ -555,12 +691,7 @@ def time_to_capacity_simple(
     t_start: float = 0.0,
     t_end: float = 600.0,
 ):
-    """
-    Bisection on a user-entered straight-line forecast (Lab 4).
-
-    This is the manual calculator endpoint.
-    The facility-aware endpoint is defined separately below.
-    """
+    """Manual calculator endpoint for bisection (Lab 4)."""
 
     if capacity <= 0:
 
@@ -574,13 +705,11 @@ def time_to_capacity_simple(
 
         raise HTTPException(
             status_code=400,
-            detail="The search window must be greater than zero.",
+            detail="t_end must be greater than t_start.",
         )
 
 
-    def forecast(minutes: float) -> float:
-
-        return current + rate_per_minute * minutes
+    forecast = lambda t: current + rate_per_minute * t
 
 
     result = na.time_to_capacity(
@@ -596,53 +725,48 @@ def time_to_capacity_simple(
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # SECTION 2: HEALTH
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @app.get("/health")
 def health():
-    """Quick server liveness check."""
-
     return {
-        "status": "ok",
+        "status": "ok"
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # SECTION 3: FACILITIES
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @app.get("/facilities")
 def list_facilities(
     session: Session = Depends(get_session),
 ):
     """
-    Return car parks with friendly display labels.
-
-    Original UCI SystemCodeNumber remains in `name`.
-    The frontend must display `display_name`, not `name`.
+    Return original UCI codes for internal use
+    and friendly names for the frontend.
     """
 
     from models import ParkingFacility
 
     facilities = (
         session.query(ParkingFacility)
-        .order_by(
-            ParkingFacility.name.asc()
-        )
+        .order_by(ParkingFacility.name.asc())
         .all()
     )
 
 
     return [
+
         {
             "facility_id": facility.facility_id,
 
-            # Original UCI identifier retained for compatibility.
+            # Original UCI identifier retained.
             "name": facility.name,
 
-            # Friendly label for the user interface.
+            # User-friendly frontend label.
             "display_name": f"Car Park {index:02d}",
 
             "capacity": facility.capacity,
@@ -652,12 +776,13 @@ def list_facilities(
             facilities,
             start=1,
         )
+
     ]
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # SECTION 4: OCCUPANCY RECORDS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @app.get("/facilities/{facility_id}/occupancy")
 def facility_occupancy(
@@ -672,17 +797,11 @@ def facility_occupancy(
     ),
     session: Session = Depends(get_session),
 ):
-    """
-    Return historical occupancy records.
-
-    This endpoint preserves raw observations, including records outside
-    the user-facing operating window. Analysis and forecast endpoints
-    apply their own same-day operating-window restrictions.
-    """
+    """Retrieve original recorded occupancy observations."""
 
     from models import OccupancyRecord
 
-    facility = _get_facility_or_404(
+    facility = _facility_or_404(
         session,
         facility_id,
     )
@@ -693,36 +812,40 @@ def facility_occupancy(
     )
 
 
-    if start:
+    start_dt = (
+        _parse_range_datetime(start, "start")
+        if start
+        else None
+    )
 
-        start_dt = _parse_range_datetime(
-            start,
-            "start",
+    end_dt = (
+        _parse_range_datetime(
+            end,
+            "end",
+            is_end=True,
+        )
+        if end
+        else None
+    )
+
+
+    if start_dt and end_dt and start_dt > end_dt:
+
+        raise HTTPException(
+            status_code=400,
+            detail="start must be earlier than or equal to end.",
         )
 
+
+    if start_dt:
         query = query.filter(
             OccupancyRecord.timestamp >= start_dt
         )
 
 
-    if end:
-
-        end_dt = _parse_range_datetime(
-            end,
-            "end",
-            is_end=True,
-        )
-
+    if end_dt:
         query = query.filter(
             OccupancyRecord.timestamp <= end_dt
-        )
-
-
-    if start and end and start_dt > end_dt:
-
-        raise HTTPException(
-            status_code=400,
-            detail="start must be earlier than or equal to end.",
         )
 
 
@@ -735,23 +858,28 @@ def facility_occupancy(
 
 
     return {
+
         "facility_id": facility_id,
 
         "capacity": facility.capacity,
 
         "records": [
+
             {
                 "timestamp": record.timestamp.isoformat(),
                 "occupied_spaces": record.occupied_spaces,
             }
+
             for record in records
+
         ],
+
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # SECTION 5: HISTORICAL ANALYSIS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @app.get("/facilities/{facility_id}/analysis")
 def facility_analysis(
@@ -765,17 +893,15 @@ def facility_analysis(
     session: Session = Depends(get_session),
 ):
     """
-    Calculate rates, peaks and utilization.
+    Calculate historical rates, peaks and utilization.
 
     Each calendar date is processed independently.
-
-    This prevents the first reading of one day from being paired
-    with the last reading of the previous day.
+    Overnight gaps are never used to calculate rates.
     """
 
     from models import OccupancyRecord
 
-    _get_facility_or_404(
+    _facility_or_404(
         session,
         facility_id,
     )
@@ -794,32 +920,24 @@ def facility_analysis(
     )
 
 
-    if start:
+    start_dt = (
+        _parse_range_datetime(start, "start")
+        if start
+        else None
+    )
 
-        start_dt = _parse_range_datetime(
-            start,
-            "start",
-        )
-
-        query = query.filter(
-            OccupancyRecord.timestamp >= start_dt
-        )
-
-
-    if end:
-
-        end_dt = _parse_range_datetime(
+    end_dt = (
+        _parse_range_datetime(
             end,
             "end",
             is_end=True,
         )
+        if end
+        else None
+    )
 
-        query = query.filter(
-            OccupancyRecord.timestamp <= end_dt
-        )
 
-
-    if start and end and start_dt > end_dt:
+    if start_dt and end_dt and start_dt > end_dt:
 
         raise HTTPException(
             status_code=400,
@@ -827,7 +945,19 @@ def facility_analysis(
         )
 
 
-    raw_records = (
+    if start_dt:
+        query = query.filter(
+            OccupancyRecord.timestamp >= start_dt
+        )
+
+
+    if end_dt:
+        query = query.filter(
+            OccupancyRecord.timestamp <= end_dt
+        )
+
+
+    all_records = (
         query.order_by(
             OccupancyRecord.timestamp.asc()
         )
@@ -835,10 +965,10 @@ def facility_analysis(
     )
 
 
-    # Group daytime readings by calendar date.
-    records_by_day = {}
+    # Group records by date.
+    grouped = {}
 
-    for record in raw_records:
+    for record in all_records:
 
         if (
             OPENING_TIME
@@ -846,21 +976,25 @@ def facility_analysis(
             <= CLOSING_TIME
         ):
 
-            records_by_day.setdefault(
+            grouped.setdefault(
                 record.timestamp.date(),
                 [],
             ).append(record)
 
 
     all_rates = []
+
     peak_timestamps = []
 
-    total_space_minutes = 0.0
+    utilization_space_minutes = 0.0
+
     days_analysed = 0
 
+    record_count = 0
 
-    # Perform each numerical operation separately for each day.
-    for day_records in records_by_day.values():
+
+    # Run methods separately on each calendar date.
+    for day_records in grouped.values():
 
         if len(day_records) < 2:
             continue
@@ -873,22 +1007,34 @@ def facility_analysis(
 
 
         values = [
-            record.occupied_spaces
+            float(record.occupied_spaces)
             for record in day_records
         ]
 
 
-        # Lab 8: finite differences.
-        all_rates.extend(
-            na.rates(times, values)
+        # Lab 8: first finite differences.
+        rates = na.rates(
+            times,
+            values,
         )
 
 
         # Lab 8: peak detection.
-        peak_minutes = na.find_peaks(
+        peaks_for_day = na.find_peaks(
             times,
             values,
         )
+
+
+        # Lab 10: trapezoidal rule.
+        utilization_space_minutes += na.trapezoidal(
+            times,
+            values,
+            max_gap=max_gap,
+        )
+
+
+        all_rates.extend(rates)
 
 
         minute_to_timestamp = {
@@ -898,21 +1044,15 @@ def facility_analysis(
 
 
         peak_timestamps.extend(
-            minute_to_timestamp[minute]
-            for minute in peak_minutes
-            if minute in minute_to_timestamp
-        )
-
-
-        # Lab 10: trapezoidal rule.
-        total_space_minutes += na.trapezoidal(
-            times,
-            values,
-            max_gap=max_gap,
+            minute_to_timestamp[peak]
+            for peak in peaks_for_day
+            if peak in minute_to_timestamp
         )
 
 
         days_analysed += 1
+
+        record_count += len(day_records)
 
 
     if days_analysed == 0:
@@ -920,19 +1060,17 @@ def facility_analysis(
         raise HTTPException(
             status_code=400,
             detail=(
-                "Need at least 2 readings on the same day "
-                "between 08:00 AM and 04:30 PM to compute analysis."
+                "Need at least two daytime readings on the same day "
+                "to calculate historical analysis."
             ),
         )
 
 
     return {
+
         "facility_id": facility_id,
 
-        "num_records": sum(
-            len(day_records)
-            for day_records in records_by_day.values()
-        ),
+        "num_records": record_count,
 
         "days_analysed": days_analysed,
 
@@ -940,76 +1078,84 @@ def facility_analysis(
 
         "peak_timestamps": peak_timestamps,
 
-        "utilization_space_minutes": total_space_minutes,
+        "utilization_space_minutes": utilization_space_minutes,
 
-        "utilization_space_hours": total_space_minutes / 60.0,
+        "utilization_space_hours": (
+            utilization_space_minutes / 60.0
+        ),
+
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # SECTION 6: AVAILABILITY
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @app.get("/facilities/{facility_id}/availability")
 def facility_availability(
     facility_id: int,
     at: str = Query(
         ...,
-        description="Target ISO datetime on the selected day",
+        description="Target ISO datetime on the selected date",
     ),
     as_of: Optional[str] = Query(
         None,
-        description="Actual known reading timestamp on the same day",
+        description="Actual recorded anchor reading timestamp",
     ),
     session: Session = Depends(get_session),
 ):
     """
-    Estimate parking occupancy at a selected time.
+    Estimate occupancy at a selected time.
 
-    Rules:
+    Cases:
 
-    1. at <= as_of:
-       Use interpolation between readings from the selected date.
+    1. Target equals an actual observation:
+       Return the recorded occupancy.
 
-    2. at > as_of:
-       Use forecasting from the selected actual reading.
+    2. Target is before an explicit as_of:
+       Interpolate using same-day readings known by as_of.
 
-    3. Do not extrapolate before the first reading.
+    3. Target is after the anchor:
+       Use the trained ML forecast model.
 
-    4. Do not combine readings from different dates.
-
-    5. Do not forecast past 16:30.
-
-    Returns capacity, predicted occupancy, spaces left, status,
-    prediction source and time-to-capacity.
+    No future observation is used as an input to a future prediction.
     """
 
-    facility = _get_facility_or_404(
+    facility = _facility_or_404(
         session,
         facility_id,
     )
 
+    capacity = float(
+        facility.capacity
+    )
 
-    if facility.capacity <= 0:
 
-        raise HTTPException(
-            status_code=400,
-            detail="Facility capacity must be greater than zero.",
-        )
-
+    # --------------------------------------------------------
+    # Target validation
+    # --------------------------------------------------------
 
     at_dt = _parse_datetime(
         at,
         "at",
     )
 
-    _validate_operating_time(
-        at_dt,
-        "Target time",
-    )
+
+    try:
+
+        validate_operating_time(
+            at_dt,
+            "Target time",
+        )
+
+    except ValueError as exc:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
 
 
-    # Retrieve only readings from the target's calendar date.
     day_records = _day_records(
         session,
         facility_id,
@@ -1022,107 +1168,131 @@ def facility_availability(
         raise HTTPException(
             status_code=400,
             detail=(
-                "No readings exist for this car park on the "
-                "selected day during operating hours."
+                "No daytime readings exist for this car park "
+                "on the selected date."
             ),
         )
 
 
-    # Resolve the known reading (forecast anchor).
-    if as_of:
+    # --------------------------------------------------------
+    # Resolve anchor
+    # --------------------------------------------------------
 
-        as_of_dt = _parse_datetime(
-            as_of,
-            "as_of",
+    anchor_record = _resolve_anchor(
+        session,
+        facility_id,
+        target=at_dt,
+        as_of=as_of,
+    )
+
+    anchor = anchor_record.timestamp
+
+
+    # --------------------------------------------------------
+    # CASE 1: Future target -> ML model
+    #
+    # Even if the actual target reading is in the database,
+    # it must not be used for a genuine forecast from an earlier anchor.
+    # --------------------------------------------------------
+
+    if at_dt > anchor:
+
+        forecast, source = get_forecast_function(
+            facility_id,
+            anchor,
+            session,
         )
 
 
-        if as_of_dt.date() != at_dt.date():
+        minutes_ahead = (
+            _to_minutes(at_dt)
+            - _to_minutes(anchor)
+        )
+
+
+        try:
+
+            predicted_occupancy = forecast(
+                minutes_ahead
+            )
+
+        except ValueError as exc:
 
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "The known reading and target time "
-                    "must be on the same day."
-                ),
-            )
+                detail=str(exc),
+            ) from exc
 
 
-        _anchor_record, day_records = _get_anchor_record(
-            session,
-            facility_id,
-            as_of_dt,
-        )
-
+    # --------------------------------------------------------
+    # CASE 2: Historical target -> recorded value/interpolation
+    # --------------------------------------------------------
 
     else:
 
-        # Default to the latest reading on the selected date.
-        # Do not use the latest reading in the entire database.
-        _anchor_record = day_records[-1]
-        as_of_dt = _anchor_record.timestamp
-
-
-    # ───────────────────────────────────────────────────────────────────────
-    # CASE 1: Past or present time -> interpolation
-    # ───────────────────────────────────────────────────────────────────────
-
-    if at_dt <= as_of_dt:
-
-        before = next(
-            (
-                record
-                for record in reversed(day_records)
-                if record.timestamp <= at_dt
-            ),
-            None,
-        )
-
-
-        after = next(
+        exact = next(
             (
                 record
                 for record in day_records
-                if record.timestamp >= at_dt
+                if record.timestamp == at_dt
             ),
             None,
         )
 
 
-        if before is None:
-
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "The selected time is before the first "
-                    "reading of that day. Backward extrapolation "
-                    "is not allowed."
-                ),
-            )
-
-
-        if after is None:
-
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "No later reading on that day brackets "
-                    "the selected time. Extrapolation is not allowed."
-                ),
-            )
-
-
-        # An exact recorded time does not need interpolation.
-        if before.timestamp == after.timestamp:
+        if exact is not None:
 
             predicted_occupancy = float(
-                before.occupied_spaces
+                exact.occupied_spaces
             )
+
+            source = "observed"
 
 
         else:
 
+            # Only observations at or before the explicit anchor
+            # are available to historical interpolation.
+            eligible = [
+                record
+                for record in day_records
+                if record.timestamp <= anchor
+            ]
+
+
+            before = next(
+                (
+                    record
+                    for record in reversed(eligible)
+                    if record.timestamp < at_dt
+                ),
+                None,
+            )
+
+
+            after = next(
+                (
+                    record
+                    for record in eligible
+                    if record.timestamp > at_dt
+                ),
+                None,
+            )
+
+
+            if before is None or after is None:
+
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Cannot interpolate: two same-day readings "
+                        "known by the selected anchor must bracket the target."
+                    ),
+                )
+
+
             predicted_occupancy = na.interpolate(
+
                 _to_minutes(before.timestamp),
                 before.occupied_spaces,
 
@@ -1130,90 +1300,36 @@ def facility_availability(
                 after.occupied_spaces,
 
                 _to_minutes(at_dt),
+
             )
 
-
-        source = "interpolated"
-
-
-    # ───────────────────────────────────────────────────────────────────────
-    # CASE 2: Future time -> forecast
-    # ───────────────────────────────────────────────────────────────────────
-
-    else:
-
-        # The forecast.py implementation must select its previous
-        # readings from the same calendar date as as_of_dt.
-        forecast, source = get_forecast_function(
-            facility_id,
-            as_of_dt,
-            session,
-        )
+            source = "interpolated"
 
 
-        minutes_ahead = (
-            _to_minutes(at_dt)
-            - _to_minutes(as_of_dt)
-        )
+    # --------------------------------------------------------
+    # Availability result
+    # --------------------------------------------------------
 
-
-        predicted_occupancy = forecast(
-            minutes_ahead
-        )
-
-
-    # ───────────────────────────────────────────────────────────────────────
-    # Availability calculation
-    # ───────────────────────────────────────────────────────────────────────
-
-    # The display value must stay within the facility's capacity.
-    predicted_occupancy = max(
-        0.0,
-        min(
-            float(facility.capacity),
-            float(predicted_occupancy),
-        ),
+    predicted_occupancy, spaces_left, status = _availability_status(
+        capacity,
+        predicted_occupancy,
     )
 
 
-    spaces_left = max(
-        0.0,
-        float(facility.capacity) - predicted_occupancy,
-    )
+    # --------------------------------------------------------
+    # Time until full
+    # --------------------------------------------------------
 
-
-    fraction_left = (
-        spaces_left / float(facility.capacity)
-    )
-
-
-    if (
-        spaces_left
-        <= STATUS_FULL_THRESHOLD * facility.capacity
-    ):
-
-        status = "likely full"
-
-
-    elif fraction_left <= STATUS_LIMITED_THRESHOLD:
-
-        status = "limited"
-
-
-    else:
-
-        status = "likely available"
-
-
-    # ───────────────────────────────────────────────────────────────────────
-    # Time until full: anchor to today's closing time
-    # ───────────────────────────────────────────────────────────────────────
-
-    minutes_until_full = _minutes_until_full(
+    forecast_for_ttc, forecast_source = get_forecast_function(
         facility_id,
-        facility.capacity,
-        as_of_dt,
+        anchor,
         session,
+    )
+
+
+    minutes_until_full = _time_to_full(
+        forecast_for_ttc,
+        capacity,
     )
 
 
@@ -1221,11 +1337,11 @@ def facility_availability(
 
         "facility_id": facility_id,
 
-        "capacity": facility.capacity,
+        "capacity": capacity,
 
         "at": at_dt.isoformat(),
 
-        "as_of": as_of_dt.isoformat(),
+        "as_of": anchor.isoformat(),
 
         "predicted_occupancy": round(
             predicted_occupancy,
@@ -1240,6 +1356,8 @@ def facility_availability(
         "status": status,
 
         "source": source,
+
+        "forecast_source": forecast_source,
 
         "minutes_until_full": (
             round(minutes_until_full, 2)
@@ -1256,9 +1374,9 @@ def facility_availability(
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # SECTION 7: FACILITY TIME-TO-CAPACITY
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 @app.get("/facilities/{facility_id}/time-to-capacity")
 def facility_time_to_capacity(
@@ -1270,74 +1388,25 @@ def facility_time_to_capacity(
     t_end: float = Query(
         600.0,
         gt=0,
-        description="Maximum search window in minutes",
+        description="Maximum requested search window in minutes",
     ),
     session: Session = Depends(get_session),
 ):
-    """
-    Estimate when the facility will reach capacity.
+    """Find when the forecast occupancy curve reaches capacity."""
 
-    The search is limited to the remaining operating time
-    on the anchor's calendar date.
-    """
-
-    facility = _get_facility_or_404(
+    facility = _facility_or_404(
         session,
         facility_id,
     )
 
 
-    # Resolve the forecast anchor.
-    if as_of:
-
-        anchor = _parse_datetime(
-            as_of,
-            "as_of",
-        )
-
-        _get_anchor_record(
-            session,
-            facility_id,
-            anchor,
-        )
-
-
-    else:
-
-        latest = _latest_valid_reading(
-            session,
-            facility_id,
-        )
-
-        if latest is None:
-
-            raise HTTPException(
-                status_code=400,
-                detail="No daytime readings exist for this facility.",
-            )
-
-        anchor = latest.timestamp
-
-
-    # Calculate the remaining minutes before closing.
-    closing_datetime = datetime.combine(
-        anchor.date(),
-        CLOSING_TIME,
+    anchor_record = _resolve_anchor(
+        session,
+        facility_id,
+        as_of=as_of,
     )
 
-
-    remaining_minutes = max(
-        0.0,
-        _to_minutes(closing_datetime)
-        - _to_minutes(anchor),
-    )
-
-
-    # Never search beyond the remaining operating window.
-    search_window = min(
-        float(t_end),
-        remaining_minutes,
-    )
+    anchor = anchor_record.timestamp
 
 
     forecast, source = get_forecast_function(
@@ -1347,23 +1416,38 @@ def facility_time_to_capacity(
     )
 
 
-    if search_window <= 0:
-
-        minutes = (
-            0.0
-            if forecast(0.0) >= facility.capacity
-            else None
+    available_window = float(
+        getattr(
+            forecast,
+            "max_horizon_minutes",
+            0.0,
         )
+    )
 
 
-    else:
+    # Do not search beyond the actual forecast endpoint.
+    search_window = min(
+        float(t_end),
+        available_window,
+    )
+
+
+    if forecast(0.0) >= facility.capacity:
+
+        minutes = 0.0
+
+    elif search_window > 0:
 
         minutes = na.time_to_capacity(
             forecast,
-            facility.capacity,
+            float(facility.capacity),
             t_start=0.0,
             t_end=search_window,
         )
+
+    else:
+
+        minutes = None
 
 
     return {
@@ -1389,43 +1473,146 @@ def facility_time_to_capacity(
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# SECTION 8: ML FORECAST ENDPOINTS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
+# SECTION 8: ML FORECAST CURVE
+# ============================================================
 
 @app.get("/facilities/{facility_id}/forecast")
-def facility_forecast(facility_id: int):
-    """Return 501 until the trained ML model is integrated."""
+def facility_forecast(
+    facility_id: int,
+    as_of: Optional[str] = Query(
+        None,
+        description="Actual recorded forecast anchor timestamp",
+    ),
+    session: Session = Depends(get_session),
+):
+    """
+    Return the full model forecast curve.
 
-    return JSONResponse(
-        status_code=501,
-        content={
-            "status": "model_not_ready",
-            "detail": (
-                "ML forecasting model has not been built yet."
-            ),
-        },
+    The curve contains:
+        minutes: minutes after the anchor
+        spaces: occupied spaces
+        timestamps: corresponding clock timestamps
+        source: model or placeholder
+    """
+
+    facility = _facility_or_404(
+        session,
+        facility_id,
     )
 
+
+    anchor_record = _resolve_anchor(
+        session,
+        facility_id,
+        as_of=as_of,
+    )
+
+    anchor = anchor_record.timestamp
+
+
+    forecast, source = get_forecast_function(
+        facility_id,
+        anchor,
+        session,
+    )
+
+
+    minutes = list(
+        forecast.curve_minutes
+    )
+
+    spaces = list(
+        forecast.curve_spaces
+    )
+
+
+    timestamps = [
+
+        (
+            anchor
+            + timedelta(minutes=float(minute))
+        ).isoformat()
+
+        for minute in minutes
+
+    ]
+
+
+    return {
+
+        "facility_id": facility_id,
+
+        "facility_code": facility.name,
+
+        "capacity": facility.capacity,
+
+        "as_of": anchor.isoformat(),
+
+        "minutes": minutes,
+
+        "spaces": [
+            round(float(value), 2)
+            for value in spaces
+        ],
+
+        "timestamps": timestamps,
+
+        "source": source,
+
+    }
+
+
+# ============================================================
+# SECTION 9: MODEL METRICS
+# ============================================================
 
 @app.get("/model/metrics")
 def model_metrics():
-    """Return 501 until the trained model has been evaluated."""
+    """Return model metadata and the evaluation report from Kaggle training."""
 
-    return JSONResponse(
-        status_code=501,
-        content={
-            "status": "model_not_ready",
-            "detail": (
-                "ML forecasting model has not been built yet."
-            ),
-        },
-    )
+    from ml.config import METADATA_PATH
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# SECTION 9: LANGGRAPH ASSISTANT
-# ═══════════════════════════════════════════════════════════════════════════
+    if not METADATA_PATH.exists():
+
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "model_not_ready",
+                "detail": "Model metadata was not found.",
+            },
+        )
+
+
+    try:
+
+        with open(
+            METADATA_PATH,
+            "r",
+            encoding="utf-8",
+        ) as file:
+
+            return json.load(file)
+
+
+    except (OSError, json.JSONDecodeError):
+
+        logger.exception(
+            "Unable to read model metadata."
+        )
+
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "Unable to read model metadata."
+            },
+        )
+
+
+# ============================================================
+# SECTION 10: AUTHENTICATED LANGGRAPH CHAT
+# ============================================================
 
 @app.post("/chat")
 async def chat(
@@ -1435,22 +1622,12 @@ async def chat(
     """
     Pass a message to the LangGraph agent.
 
-    Requires:
-        Authorization: Bearer <token>
+    Requires an Authorization Bearer token.
 
-    Error handling:
-        401: Missing or invalid JWT (handled by authentication dependency).
-        429: Provider rate limit.
-        502: Provider authentication or connection error.
-        503: Missing LLM configuration.
+    Missing LLM configuration -> 503.
+    Provider rate limit -> 429.
+    Provider authentication/connection failure -> 502.
     """
-
-    import logging
-
-    logger = logging.getLogger(
-        "smartpark.chat"
-    )
-
 
     try:
 
@@ -1484,7 +1661,6 @@ async def chat(
         error_text = str(exc).lower()
 
 
-        # Provider rate limit.
         if (
             "rate" in error_text
             and "limit" in error_text
@@ -1501,12 +1677,14 @@ async def chat(
             )
 
 
-        # Provider authentication or rejected key.
-        if (
-            "auth" in error_text
-            or "401" in error_text
-            or "api key" in error_text
-            or "invalid" in error_text
+        if any(
+            item in error_text
+            for item in (
+                "auth",
+                "401",
+                "api key",
+                "invalid",
+            )
         ):
 
             return JSONResponse(
@@ -1514,13 +1692,12 @@ async def chat(
                 content={
                     "error": (
                         "The assistant service rejected its access key. "
-                        "Please check the configuration and try again."
+                        "Please check the configuration."
                     )
                 },
             )
 
 
-        # Generic provider or connection error.
         return JSONResponse(
             status_code=502,
             content={

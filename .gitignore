@@ -7,3 +7,9 @@ data/
 SmartPark_Context.md
 *.db
 dist/
+
+# Model downloaded automatically from Hugging Face
+/backend/model/smartpark_model.joblib
+
+# Hugging Face local download metadata/cache
+/backend/model/.cache/

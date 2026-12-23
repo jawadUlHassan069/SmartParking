@@ -20,11 +20,10 @@ psycopg2-binary==2.9.10     # PostgreSQL driver (not needed if using SQLite only
 python-dotenv==1.0.1        # reads backend/.env into os.environ
 
 # ── Data loading ──────────────────────────────────────────────────────────────
-pandas==2.2.3               # CSV cleaning in load_data.py
-numpy==2.1.3                # used by pandas
-
+numpy==2.1.3
+pandas==2.3.3
 # ── LangGraph agent ───────────────────────────────────────────────────────────
-langgraph==1.3.4
+langgraph==0.2.60
 langchain-core==0.3.28
 langchain-openai==0.2.14    # ChatOpenAI; swap this out to change LLM provider
 
@@ -34,3 +33,9 @@ pytest==8.3.4
 # ── Authentication ────────────────────────────────────────────────────────────
 pwdlib[argon2]==0.4.2       # Argon2 password hashing
 PyJWT==2.15.1               # JWT token creation and verification
+
+scikit-learn==1.6.1
+joblib==1.6.0
+
+
+huggingface_hub>=0.26.0,<2.0

@@ -1,97 +1,134 @@
 """
-SmartPark - Same-day forecasting placeholder.
+SmartPark - Forecasting Service
 
-Uses the latest one or two readings from the anchor's calendar day
-to generate a straight-line occupancy forecast.
+Connects the trained ML model with the existing Numerical Analysis Engine.
 
-Rules:
-- Never use readings from a previous day.
-- Only use readings between 08:00 and 16:30.
-- Never forecast beyond 16:30.
-- Use the first finite difference for the occupancy rate.
-- Do not clip the forecast at capacity because bisection needs
-  to detect when the forecast crosses the capacity threshold.
+Public function:
+    get_forecast_function(facility_id, anchor_time, session)
 
-The trained ML model will replace the placeholder later.
-The public function signature will remain unchanged.
+Returns:
+    forecast_function, source
+
+The returned forecast function accepts minutes after the anchor
+and returns predicted occupied parking spaces.
+
+Possible sources:
+    "model"        - trained Random Forest model
+    "placeholder"  - straight-line fallback
+
+The forecast never crosses calendar dates or closing time.
 """
 
-from datetime import datetime, time
+from __future__ import annotations
+
+import logging
 import math
+import threading
+
+from bisect import bisect_right
+from datetime import datetime, time
 
 import na_engine as na
 
+from ml.config import (
+    MODEL_DIR,
+    FORECAST_STEP_MINUTES,
+)
 
-# ═══════════════════════════════════════════════════════════════════════════
+
+logger = logging.getLogger("smartpark.forecast")
+
+
+# ============================================================
 # OPERATING HOURS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 OPENING_TIME = time(8, 0)
 CLOSING_TIME = time(16, 30)
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# AVAILABILITY STATUS THRESHOLDS
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
+# AVAILABILITY THRESHOLDS
+# ============================================================
 
 STATUS_LIMITED_THRESHOLD = 0.10
 STATUS_FULL_THRESHOLD = 0.0
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# VALIDATION
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
+# ML MODEL CACHE
+# ============================================================
 
-def _validate_operating_time(
-    value: datetime,
-    field_name: str = "time",
-) -> None:
+_CACHED_MODEL = None
+_MODEL_LOAD_ATTEMPTED = False
+_MODEL_LOAD_LOCK = threading.Lock()
+
+
+def _load_model_once():
     """
-    Validate a timestamp against the supported operating window.
+    Load the ML model once per backend process.
 
-    SmartPark uses timezone-naive local timestamps.
+    If loading fails, return None and allow placeholder
+    forecasting to be used instead.
+
+    Restart the backend after replacing the model files.
     """
 
-    if not isinstance(value, datetime):
-        raise ValueError(
-            f"{field_name} must be a datetime value."
-        )
+    global _CACHED_MODEL
+    global _MODEL_LOAD_ATTEMPTED
 
-    if value.tzinfo is not None and value.utcoffset() is not None:
-        raise ValueError(
-            f"{field_name} must not contain a timezone offset."
-        )
+    if _MODEL_LOAD_ATTEMPTED:
+        return _CACHED_MODEL
 
-    if value.time() < OPENING_TIME:
-        raise ValueError(
-            f"{field_name} is before the 08:00 AM opening time."
-        )
+    with _MODEL_LOAD_LOCK:
 
-    if value.time() > CLOSING_TIME:
-        raise ValueError(
-            f"{field_name} is after the 04:30 PM closing time."
-        )
+        if _MODEL_LOAD_ATTEMPTED:
+            return _CACHED_MODEL
+
+        try:
+
+            from ml.predict import ForecastModel
+
+            _CACHED_MODEL = ForecastModel.load(
+                MODEL_DIR
+            )
+
+            logger.info(
+                "SmartPark ML model loaded: %s",
+                _CACHED_MODEL.model_name,
+            )
+
+        except Exception:
+
+            _CACHED_MODEL = None
+
+            logger.exception(
+                "Unable to load ML model. "
+                "Using placeholder forecasting."
+            )
+
+        finally:
+
+            _MODEL_LOAD_ATTEMPTED = True
+
+    return _CACHED_MODEL
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 # TIME CONVERSION
-# ═══════════════════════════════════════════════════════════════════════════
+# ============================================================
 
 def _to_minutes(ts: datetime) -> float:
     """
-    Convert a datetime into minutes on a consistent time scale.
+    Convert a timezone-naive datetime into absolute minutes.
 
-    This is the ONE timestamp-to-minutes conversion function
-    used by the backend.
-
-    It uses datetime arithmetic rather than datetime.timestamp()
-    so naive timestamps do not depend on the operating system's
-    local timezone configuration.
+    Uses datetime arithmetic instead of datetime.timestamp(),
+    so results do not depend on the machine's local timezone.
     """
 
     if not isinstance(ts, datetime):
-        raise TypeError(
-            "ts must be a datetime value."
+        raise ValueError(
+            "Timestamp must be a datetime."
         )
 
     if ts.tzinfo is not None and ts.utcoffset() is not None:
@@ -106,9 +143,252 @@ def _to_minutes(ts: datetime) -> float:
     ).total_seconds() / 60.0
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# MAIN FORECAST FUNCTION
-# ═══════════════════════════════════════════════════════════════════════════
+def validate_operating_time(
+    ts: datetime,
+    field_name: str = "time",
+):
+    """Validate a timestamp against the supported operating window."""
+
+    _to_minutes(ts)
+
+    if not (
+        OPENING_TIME <= ts.time() <= CLOSING_TIME
+    ):
+        raise ValueError(
+            f"{field_name} must be between 08:00 and 16:30."
+        )
+
+
+# ============================================================
+# CONTINUOUS FORECAST CURVE
+# ============================================================
+
+def _build_curve_function(minutes, spaces):
+    """
+    Build a continuous occupancy function using NA interpolation.
+
+    The forecast is only defined inside its available window.
+    No extrapolation is allowed.
+    """
+
+    minutes = [
+        float(value)
+        for value in minutes
+    ]
+
+    spaces = [
+        float(value)
+        for value in spaces
+    ]
+
+    if not minutes or len(minutes) != len(spaces):
+        raise ValueError(
+            "Forecast arrays must be non-empty and have equal lengths."
+        )
+
+    if abs(minutes[0]) > 1e-8:
+        raise ValueError(
+            "Forecast must start at minute zero."
+        )
+
+    if not all(
+        math.isfinite(value)
+        for value in minutes + spaces
+    ):
+        raise ValueError(
+            "Forecast contains non-finite values."
+        )
+
+    if any(
+        minutes[i] >= minutes[i + 1]
+        for i in range(len(minutes) - 1)
+    ):
+        raise ValueError(
+            "Forecast times must be strictly increasing."
+        )
+
+    def forecast(t_minutes: float) -> float:
+        """
+        Predict occupancy at t_minutes after the anchor.
+
+        Exact grid points return their stored prediction.
+        Intermediate points use the NA Engine.
+        """
+
+        try:
+            t = float(t_minutes)
+
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Forecast time must be numeric."
+            ) from exc
+
+        if not math.isfinite(t):
+            raise ValueError(
+                "Forecast time must be finite."
+            )
+
+        if (
+            t < -1e-8
+            or t > minutes[-1] + 1e-8
+        ):
+            raise ValueError(
+                "Requested time is outside the available forecast window. "
+                "Extrapolation is not allowed."
+            )
+
+        # First point is the actual observed reading.
+        if abs(t) <= 1e-8:
+            return spaces[0]
+
+        # Return final prediction directly.
+        if abs(t - minutes[-1]) <= 1e-8:
+            return spaces[-1]
+
+        index = bisect_right(
+            minutes,
+            t,
+        ) - 1
+
+        return float(
+            na.interpolate(
+                minutes[index],
+                spaces[index],
+                minutes[index + 1],
+                spaces[index + 1],
+                t,
+            )
+        )
+
+    # Attach curve information for the API and bisection.
+    forecast.max_horizon_minutes = float(
+        minutes[-1]
+    )
+
+    forecast.curve_minutes = minutes
+
+    forecast.curve_spaces = spaces
+
+    return forecast
+
+
+# ============================================================
+# PLACEHOLDER FALLBACK
+# ============================================================
+
+def _placeholder_curve(
+    capacity: float,
+    anchor_time: datetime,
+    last_two,
+):
+    """
+    Create a straight-line fallback when the ML model
+    cannot be used.
+
+    The rate is calculated from the latest two readings
+    from the same calendar day.
+
+    The forecast is not upper-clipped at capacity, because
+    bisection must detect when the curve crosses capacity.
+    """
+
+    latest = last_two[0]
+
+    current_occupancy = float(
+        latest.occupied_spaces
+    )
+
+    if len(last_two) == 2:
+
+        previous = last_two[1]
+
+        rate = na.rate_of_change(
+
+            _to_minutes(previous.timestamp),
+
+            float(previous.occupied_spaces),
+
+            _to_minutes(latest.timestamp),
+
+            current_occupancy,
+
+        )
+
+    else:
+
+        # Only one same-day reading is available.
+        rate = 0.0
+
+
+    closing_datetime = datetime.combine(
+        anchor_time.date(),
+        CLOSING_TIME,
+    )
+
+    max_horizon = max(
+        0.0,
+        _to_minutes(closing_datetime)
+        - _to_minutes(anchor_time),
+    )
+
+
+    step = int(FORECAST_STEP_MINUTES)
+
+    if step <= 0:
+        raise ValueError(
+            "Forecast step must be positive."
+        )
+
+
+    number_of_steps = int(
+        max_horizon // step
+    )
+
+
+    minutes = [
+        float(index * step)
+        for index in range(number_of_steps + 1)
+    ]
+
+
+    if not minutes:
+        minutes = [0.0]
+
+
+    # Include closing-time endpoint where needed.
+    if (
+        max_horizon - minutes[-1] > 1e-8
+    ):
+        minutes.append(
+            float(max_horizon)
+        )
+
+
+    spaces = [
+
+        max(
+            0.0,
+            current_occupancy + rate * t,
+        )
+
+        for t in minutes
+
+    ]
+
+
+    # Ensure the first point is exactly the actual observation.
+    spaces[0] = current_occupancy
+
+
+    return _build_curve_function(
+        minutes,
+        spaces,
+    )
+
+
+# ============================================================
+# MAIN PUBLIC FUNCTION
+# ============================================================
 
 def get_forecast_function(
     facility_id: int,
@@ -116,43 +396,32 @@ def get_forecast_function(
     session,
 ):
     """
-    Return a forecast function for a selected car park.
-
-    The returned function has the form:
-
-        forecast(t_minutes) -> predicted occupancy
-
-    where t_minutes is the number of minutes after anchor_time.
+    Return a future occupancy function for a facility.
 
     PARAMETERS
     ----------
     facility_id:
-        Database ID of the selected car park.
+        Integer primary key from ParkingFacility.
 
     anchor_time:
-        Starting timestamp for the forecast.
+        Actual reading timestamp used as the forecast starting point.
 
     session:
-        Open SQLAlchemy database session.
+        Active SQLAlchemy session.
 
     RETURNS
     -------
     forecast:
-        A callable that predicts occupied spaces.
+        Callable accepting minutes after anchor_time.
 
     source:
-        "placeholder" until the trained ML model is integrated.
+        "model" or "placeholder".
 
-    FORECAST LOGIC
-    --------------
-    1. Retrieve the facility and its capacity.
-    2. Retrieve the latest two readings from the anchor's date.
-    3. Calculate the first finite-difference rate.
-    4. Estimate occupancy at the anchor time.
-    5. Generate a straight-line forecast.
-    6. Restrict predictions to the remaining operating window.
-
-    No readings from previous dates are used.
+    IMPORTANT
+    ---------
+    Random Forest was trained with original UCI facility codes,
+    so facility.name is passed to the model instead of the integer
+    database facility_id.
     """
 
     from models import (
@@ -160,19 +429,20 @@ def get_forecast_function(
         ParkingFacility,
     )
 
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 1: Validate anchor time
-    # ───────────────────────────────────────────────────────────────────────
 
-    _validate_operating_time(
+    # --------------------------------------------------------
+    # STEP 1: Validate anchor time.
+    # --------------------------------------------------------
+
+    validate_operating_time(
         anchor_time,
-        "Anchor time",
+        "Forecast anchor",
     )
 
 
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 2: Retrieve facility and capacity
-    # ───────────────────────────────────────────────────────────────────────
+    # --------------------------------------------------------
+    # STEP 2: Retrieve facility.
+    # --------------------------------------------------------
 
     facility = session.get(
         ParkingFacility,
@@ -184,17 +454,20 @@ def get_forecast_function(
             f"Facility {facility_id} not found."
         )
 
-    capacity = float(facility.capacity)
+
+    capacity = float(
+        facility.capacity
+    )
 
     if not math.isfinite(capacity) or capacity <= 0:
         raise ValueError(
-            f"Facility {facility_id} has an invalid capacity."
+            "Facility capacity must be greater than zero."
         )
 
 
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 3: Retrieve same-day readings
-    # ───────────────────────────────────────────────────────────────────────
+    # --------------------------------------------------------
+    # STEP 3: Retrieve the latest two SAME-DAY readings.
+    # --------------------------------------------------------
 
     day_start = datetime.combine(
         anchor_time.date(),
@@ -207,172 +480,176 @@ def get_forecast_function(
     )
 
     last_two = (
+
         session.query(OccupancyRecord)
+
         .filter(
+
             OccupancyRecord.facility_id == facility_id,
 
-            # Same calendar day.
             OccupancyRecord.timestamp >= day_start,
 
-            # No readings after the anchor.
             OccupancyRecord.timestamp <= anchor_time,
 
-            # No readings outside closing time.
             OccupancyRecord.timestamp <= day_end,
+
         )
+
         .order_by(
             OccupancyRecord.timestamp.desc()
         )
+
         .limit(2)
+
         .all()
+
     )
 
 
     if not last_two:
         raise ValueError(
-            f"No readings at or before "
-            f"{anchor_time.isoformat()} "
-            f"for facility {facility_id} on that day."
+            f"No daytime readings at or before "
+            f"{anchor_time.isoformat()} for facility {facility_id}."
         )
 
 
-    # The newest reading is first.
     latest = last_two[0]
 
-    latest_occupancy = float(
-        latest.occupied_spaces
-    )
 
-
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 4: Calculate the occupancy rate
-    # ───────────────────────────────────────────────────────────────────────
-
-    if len(last_two) == 1:
-
-        # Only one same-day reading exists.
-        # There is not enough information to calculate a rate.
-        # Assume occupancy remains constant.
-
-        rate_per_minute = 0.0
-
-    else:
-
-        previous = last_two[1]
-
-        # Calculate the first finite difference.
-        #
-        # Rate = (change in occupancy) / (change in time)
-        #
-        # na.rate_of_change() returns spaces per minute.
-
-        rate_per_minute = na.rate_of_change(
-
-            _to_minutes(previous.timestamp),
-
-            float(previous.occupied_spaces),
-
-            _to_minutes(latest.timestamp),
-
-            latest_occupancy,
-
+    # An anchor must be an actual observation.
+    if latest.timestamp != anchor_time:
+        raise ValueError(
+            "Forecast anchor must match an actual recorded reading. "
+            f"Latest reading is {latest.timestamp.isoformat()}."
         )
 
 
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 5: Determine occupancy at the anchor time
-    # ───────────────────────────────────────────────────────────────────────
-
-    minutes_from_latest_to_anchor = (
-        _to_minutes(anchor_time)
-        - _to_minutes(latest.timestamp)
-    )
-
-    occupancy_at_anchor = (
-        latest_occupancy
-        + rate_per_minute * minutes_from_latest_to_anchor
+    previous = (
+        last_two[1]
+        if len(last_two) == 2
+        else None
     )
 
 
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 6: Determine the maximum forecast horizon
-    # ───────────────────────────────────────────────────────────────────────
+    # --------------------------------------------------------
+    # STEP 4: Calculate training-compatible anchor features.
+    # --------------------------------------------------------
 
-    closing_datetime = datetime.combine(
-        anchor_time.date(),
-        CLOSING_TIME,
-    )
+    try:
 
-    max_horizon_minutes = max(
-        0.0,
+        from ml.features import anchor_features
 
-        _to_minutes(closing_datetime)
-        - _to_minutes(anchor_time),
-    )
+        rate_now, delta = anchor_features(
+
+            cap=capacity,
+
+            last_ts=latest.timestamp,
+
+            last_occ=latest.occupied_spaces,
+
+            prev_ts=(
+                previous.timestamp
+                if previous is not None
+                else None
+            ),
+
+            prev_occ=(
+                previous.occupied_spaces
+                if previous is not None
+                else None
+            ),
+
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Unable to calculate ML anchor features. "
+            "Using placeholder."
+        )
+
+        return (
+            _placeholder_curve(
+                capacity,
+                anchor_time,
+                last_two,
+            ),
+            "placeholder",
+        )
 
 
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 7: Generate the straight-line forecast
-    # ───────────────────────────────────────────────────────────────────────
+    # --------------------------------------------------------
+    # STEP 5: Load and use the trained model.
+    # --------------------------------------------------------
 
-    def forecast(t_minutes: float) -> float:
-        """
-        Estimate occupied spaces t_minutes after the anchor.
+    model = _load_model_once()
 
-        Formula:
-
-            forecast(t) = occupancy_at_anchor + rate * t
-
-        The result is NOT clipped at capacity.
-
-        This is important because bisection searches for:
-
-            forecast(t) - capacity = 0
-
-        Clipping at capacity would hide the crossing behaviour
-        needed by the numerical method.
-        """
+    if model is not None:
 
         try:
-            horizon = float(t_minutes)
 
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "t_minutes must be a finite number."
-            ) from exc
+            minutes, spaces = model.curve(
 
+                # Original UCI identifier.
+                facility_id=facility.name,
 
-        if not math.isfinite(horizon):
-            raise ValueError(
-                "t_minutes must be a finite number."
+                cap=capacity,
+
+                rate_now=rate_now,
+
+                delta=delta,
+
+                last_ts=latest.timestamp,
+
             )
 
 
-        if horizon < 0:
-            raise ValueError(
-                "Forecast time cannot be before the anchor."
+            forecast = _build_curve_function(
+                minutes,
+                spaces,
             )
 
 
-        if horizon > max_horizon_minutes + 1e-9:
-            raise ValueError(
-                "Forecast time extends beyond "
-                "the 04:30 PM closing time."
+            # The first point must be the observed occupancy.
+            if not math.isclose(
+                forecast(0.0),
+                float(latest.occupied_spaces),
+                rel_tol=0.0,
+                abs_tol=1e-5,
+            ):
+                raise ValueError(
+                    "Forecast curve does not start at the observed reading."
+                )
+
+
+            logger.info(
+                "Generated Random Forest forecast for %s at %s.",
+                facility.name,
+                anchor_time.isoformat(),
             )
 
 
-        predicted = (
-            occupancy_at_anchor
-            + rate_per_minute * horizon
-        )
-
-        return predicted
+            return forecast, "model"
 
 
-    # ───────────────────────────────────────────────────────────────────────
-    # STEP 8: Return forecast and source
-    # ───────────────────────────────────────────────────────────────────────
+        except Exception:
 
-    source = "placeholder"
+            logger.exception(
+                "ML forecasting failed for facility %s. "
+                "Using placeholder fallback.",
+                facility.name,
+            )
 
-    return forecast, source
+
+    # --------------------------------------------------------
+    # STEP 6: Fallback.
+    # --------------------------------------------------------
+
+    return (
+        _placeholder_curve(
+            capacity,
+            anchor_time,
+            last_two,
+        ),
+        "placeholder",
+    )

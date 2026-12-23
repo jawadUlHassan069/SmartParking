@@ -1,0 +1,371 @@
+{
+  "model_name": "random_forest",
+  "version": "1.0.0",
+  "trained_at": "2026-12-23T19:07:25.191224+00:00",
+  "sklearn_version": "1.6.1",
+  "numpy_version": "2.1.3",
+  "pandas_version": "2.3.3",
+  "joblib_version": "1.6.0",
+  "target": "occupancy_fraction",
+  "features": [
+    "fac",
+    "rate_now",
+    "delta",
+    "h",
+    "tod",
+    "dow"
+  ],
+  "facilities": [
+    "BHMBCCMKT01",
+    "BHMBCCPST01",
+    "BHMBCCSNH01",
+    "BHMBCCTHL01",
+    "BHMBRCBRG01",
+    "BHMBRCBRG02",
+    "BHMBRCBRG03",
+    "BHMBRTARC01",
+    "BHMEURBRD01",
+    "BHMEURBRD02",
+    "BHMMBMMBX01",
+    "BHMNCPHST01",
+    "BHMNCPLDH01",
+    "BHMNCPNHS01",
+    "BHMNCPNST01",
+    "BHMNCPPLS01",
+    "BHMNCPRAN01",
+    "Broad Street",
+    "Bull Ring",
+    "NIA Car Parks",
+    "NIA North",
+    "NIA South",
+    "Others-CCCPS105a",
+    "Others-CCCPS119a",
+    "Others-CCCPS133",
+    "Others-CCCPS135a",
+    "Others-CCCPS202",
+    "Others-CCCPS8",
+    "Others-CCCPS98",
+    "Shopping"
+  ],
+  "capacities": {
+    "BHMBCCMKT01": 577,
+    "BHMBCCPST01": 317,
+    "BHMBCCSNH01": 863,
+    "BHMBCCTHL01": 387,
+    "BHMBRCBRG01": 1010,
+    "BHMBRCBRG02": 1194,
+    "BHMBRCBRG03": 849,
+    "BHMBRTARC01": 496,
+    "BHMEURBRD01": 470,
+    "BHMEURBRD02": 220,
+    "BHMMBMMBX01": 687,
+    "BHMNCPHST01": 1200,
+    "BHMNCPLDH01": 720,
+    "BHMNCPNHS01": 500,
+    "BHMNCPNST01": 485,
+    "BHMNCPPLS01": 450,
+    "BHMNCPRAN01": 600,
+    "Broad Street": 690,
+    "Bull Ring": 3053,
+    "NIA Car Parks": 1268,
+    "NIA North": 480,
+    "NIA South": 788,
+    "Others-CCCPS105a": 2009,
+    "Others-CCCPS119a": 2803,
+    "Others-CCCPS133": 4675,
+    "Others-CCCPS135a": 3883,
+    "Others-CCCPS202": 2937,
+    "Others-CCCPS8": 1322,
+    "Others-CCCPS98": 3103,
+    "Shopping": 1920
+  },
+  "min_tod_minute": 450.55,
+  "max_tod_minute": 994.4666666666667,
+  "max_horizon_minutes": 540.1499999985099,
+  "split": {
+    "train": {
+      "start": "2016-10-04",
+      "end": "2016-11-25",
+      "number_of_days": 51
+    },
+    "validation": {
+      "start": "2016-11-26",
+      "end": "2016-12-08",
+      "number_of_days": 11
+    },
+    "test": {
+      "start": "2016-12-09",
+      "end": "2016-12-19",
+      "number_of_days": 11
+    }
+  },
+  "cleaning_report": {
+    "A_dropped_missing_or_zero_capacity": 0,
+    "B_dropped_unparseable_timestamp_or_occupancy": 0,
+    "C_dropped_duplicates": 216,
+    "D_clipped_negative_occupancy": 12,
+    "E_clipped_occupancy_above_capacity": 373,
+    "F_rows_moved_by_sort": 0,
+    "rows_before_cleaning": 35717,
+    "rows_after_cleaning": 35501,
+    "rows_removed_total": 216
+  },
+  "validation": {
+    "selection_metric": "MAE_spaces",
+    "selected_model": "random_forest",
+    "candidate_results": [
+      {
+        "model": "persistence",
+        "MAE_spaces": 239.40427903317453,
+        "RMSE_spaces": 446.18382202598985,
+        "samples": 45758
+      },
+      {
+        "model": "profile",
+        "MAE_spaces": 107.46475164027176,
+        "RMSE_spaces": 183.13945291942878,
+        "samples": 45758
+      },
+      {
+        "model": "ridge",
+        "MAE_spaces": 133.77968339300637,
+        "RMSE_spaces": 234.95629852869465,
+        "samples": 45758
+      },
+      {
+        "model": "random_forest",
+        "MAE_spaces": 66.84032556580841,
+        "RMSE_spaces": 128.01565861831637,
+        "samples": 45758
+      },
+      {
+        "model": "hist_gradient_boosting",
+        "MAE_spaces": 69.22926326891778,
+        "RMSE_spaces": 130.2193666016254,
+        "samples": 45758
+      }
+    ]
+  },
+  "test": {
+    "MAE_spaces": 63.9072243788832,
+    "RMSE_spaces": 122.90275073115639,
+    "samples": 44209,
+    "best_baseline_name": "profile",
+    "best_baseline_MAE_spaces": 116.0487983212312,
+    "baseline_results": {
+      "persistence": {
+        "MAE_spaces": 236.07337872378926,
+        "RMSE_spaces": 461.8556150976431,
+        "samples": 44209
+      },
+      "profile": {
+        "MAE_spaces": 116.0487983212312,
+        "RMSE_spaces": 204.2646210318841,
+        "samples": 44209
+      }
+    }
+  },
+  "test_by_horizon": [
+    {
+      "horizon": "up to 1 h",
+      "MAE_spaces": 21.834634809908625,
+      "RMSE_spaces": 38.36456090173958,
+      "samples": 7129
+    },
+    {
+      "horizon": "1-2 h",
+      "MAE_spaces": 42.5117097133654,
+      "RMSE_spaces": 79.53981587568097,
+      "samples": 8638
+    },
+    {
+      "horizon": "2-4 h",
+      "MAE_spaces": 65.84235682599532,
+      "RMSE_spaces": 115.3607878966441,
+      "samples": 13910
+    },
+    {
+      "horizon": "over 4 h",
+      "MAE_spaces": 95.41233409390058,
+      "RMSE_spaces": 169.5030790618715,
+      "samples": 14532
+    }
+  ],
+  "test_by_facility": [
+    {
+      "facility": "BHMBCCMKT01",
+      "MAE_spaces": 31.698400367230438,
+      "RMSE_spaces": 48.58152221147963,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMBCCPST01",
+      "MAE_spaces": 26.53719455683763,
+      "RMSE_spaces": 42.91975893814684,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMBCCSNH01",
+      "MAE_spaces": 52.207954916937204,
+      "RMSE_spaces": 78.99344497637207,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMBCCTHL01",
+      "MAE_spaces": 27.534742944907737,
+      "RMSE_spaces": 42.314225259738116,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMBRCBRG01",
+      "MAE_spaces": 65.39669818260708,
+      "RMSE_spaces": 97.22483814679352,
+      "samples": 1632
+    },
+    {
+      "facility": "BHMBRCBRG02",
+      "MAE_spaces": 103.67025254565763,
+      "RMSE_spaces": 146.10608426708836,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMBRCBRG03",
+      "MAE_spaces": 50.2688847832829,
+      "RMSE_spaces": 74.23734277766609,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMBRTARC01",
+      "MAE_spaces": 25.85514420204949,
+      "RMSE_spaces": 34.92623557648115,
+      "samples": 731
+    },
+    {
+      "facility": "BHMEURBRD01",
+      "MAE_spaces": 22.581076626225975,
+      "RMSE_spaces": 31.961825384786888,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMEURBRD02",
+      "MAE_spaces": 11.582203096569037,
+      "RMSE_spaces": 15.056540875611846,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMMBMMBX01",
+      "MAE_spaces": 43.948910055779045,
+      "RMSE_spaces": 58.06544332606544,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMNCPHST01",
+      "MAE_spaces": 54.06856294986986,
+      "RMSE_spaces": 79.58082749206979,
+      "samples": 1632
+    },
+    {
+      "facility": "BHMNCPLDH01",
+      "MAE_spaces": 27.52024537184678,
+      "RMSE_spaces": 41.60537439045595,
+      "samples": 1616
+    },
+    {
+      "facility": "BHMNCPNHS01",
+      "MAE_spaces": 28.4854919896907,
+      "RMSE_spaces": 48.04803513522451,
+      "samples": 1281
+    },
+    {
+      "facility": "BHMNCPNST01",
+      "MAE_spaces": 28.949604210793407,
+      "RMSE_spaces": 39.29703454291265,
+      "samples": 1649
+    },
+    {
+      "facility": "BHMNCPPLS01",
+      "MAE_spaces": 30.64275409603687,
+      "RMSE_spaces": 46.09971070389006,
+      "samples": 1549
+    },
+    {
+      "facility": "BHMNCPRAN01",
+      "MAE_spaces": 20.43208162234858,
+      "RMSE_spaces": 28.899080539855493,
+      "samples": 1326
+    },
+    {
+      "facility": "Broad Street",
+      "MAE_spaces": 27.609064569242534,
+      "RMSE_spaces": 39.61064340676778,
+      "samples": 1649
+    },
+    {
+      "facility": "Bull Ring",
+      "MAE_spaces": 177.38141799454806,
+      "RMSE_spaces": 258.7790257649584,
+      "samples": 1649
+    },
+    {
+      "facility": "NIA Car Parks",
+      "MAE_spaces": 35.70832350311691,
+      "RMSE_spaces": 47.72014159209025,
+      "samples": 731
+    },
+    {
+      "facility": "NIA South",
+      "MAE_spaces": 34.10167114015165,
+      "RMSE_spaces": 48.15345640735422,
+      "samples": 731
+    },
+    {
+      "facility": "Others-CCCPS105a",
+      "MAE_spaces": 103.79441885676998,
+      "RMSE_spaces": 144.23002290909898,
+      "samples": 1649
+    },
+    {
+      "facility": "Others-CCCPS119a",
+      "MAE_spaces": 97.08994397653979,
+      "RMSE_spaces": 191.55191817748687,
+      "samples": 1649
+    },
+    {
+      "facility": "Others-CCCPS133",
+      "MAE_spaces": 260.48012062201195,
+      "RMSE_spaces": 370.13404279285544,
+      "samples": 1649
+    },
+    {
+      "facility": "Others-CCCPS135a",
+      "MAE_spaces": 100.86860411744554,
+      "RMSE_spaces": 142.41948085521648,
+      "samples": 1649
+    },
+    {
+      "facility": "Others-CCCPS202",
+      "MAE_spaces": 56.75157351499235,
+      "RMSE_spaces": 82.92518776885483,
+      "samples": 1649
+    },
+    {
+      "facility": "Others-CCCPS8",
+      "MAE_spaces": 60.54000689460952,
+      "RMSE_spaces": 86.24872534369482,
+      "samples": 1649
+    },
+    {
+      "facility": "Others-CCCPS98",
+      "MAE_spaces": 110.23679614364897,
+      "RMSE_spaces": 167.85582309345884,
+      "samples": 1649
+    },
+    {
+      "facility": "Shopping",
+      "MAE_spaces": 64.64042521338335,
+      "RMSE_spaces": 97.69160000108498,
+      "samples": 1649
+    }
+  ],
+  "beats_best_baseline_on_test": true
+}

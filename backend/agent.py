@@ -1,141 +1,287 @@
 """
-SmartPark - LangGraph conversational agent
+SmartPark - LangGraph Conversational Assistant.
 
-One agent, one graph. The LLM picks a tool; plain Python runs it; the LLM
-writes the answer. The LLM never does arithmetic itself.
+One agent, one graph.
 
-Tools the agent can call:
-  list_facilities      - return all car parks
-  get_occupancy        - recent readings for a facility
-  get_analysis         - rates, peaks, utilization
-  get_availability     - "will I get a spot?" answer
-  get_time_to_capacity - when will it be full?
+The LLM:
+    - Understands the user's question.
+    - Selects the appropriate tool.
+    - Explains the returned result.
 
-Environment variables (read from backend/.env):
-  OPENAI_API_KEY  - required; /chat returns 503 if missing
-  LLM_MODEL       - optional; defaults to gpt-4o-mini
+Python:
+    - Retrieves database records.
+    - Runs numerical methods.
+    - Runs ML forecasting.
+    - Calculates parking availability.
 
-Usage:
-  from agent import run_agent
-  reply = run_agent("Is car park BHMBCCMKT01 filling up?")
+The LLM never performs parking calculations itself.
 """
+
+from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+
+from typing import Optional
 
 from dotenv import load_dotenv
 
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
-# ── LLM factory ──────────────────────────────────────────────────────────────
-# All OpenAI-specific code is in this one function.
-# To switch providers, replace only this function.
+# ============================================================
+# ENVIRONMENT CONFIGURATION
+# ============================================================
+
+load_dotenv(
+    dotenv_path=os.path.join(
+        os.path.dirname(__file__),
+        ".env",
+    )
+)
+
+
+# ============================================================
+# LLM FACTORY
+# ============================================================
 
 def _make_llm():
     """
-    Create and return a LangChain ChatOpenAI instance.
-    Raises RuntimeError if OPENAI_API_KEY is not set.
+    Create the LangChain ChatOpenAI instance.
+
+    Supports:
+        OpenAI
+        OpenRouter through OPENAI_BASE_URL
+
+    Required:
+        OPENAI_API_KEY
+
+    Optional:
+        LLM_MODEL
+        OPENAI_BASE_URL
+        OPENAI_MAX_TOKENS
     """
-    api_key = os.getenv("OPENAI_API_KEY")
+
+    api_key = os.getenv(
+        "OPENAI_API_KEY"
+    )
+
     if not api_key:
+
         raise RuntimeError(
             "OPENAI_API_KEY is not set in backend/.env. "
             "Add it to use the assistant."
         )
-    model = os.getenv("LLM_MODEL", "gpt-4o-mini")
 
-    # Optional custom API endpoint. Leave empty for OpenAI; set it to
-    # https://openrouter.ai/api/v1 to use an OpenRouter key (then LLM_MODEL
-    # must be an OpenRouter model name such as openai/gpt-4o-mini).
-    base_url = os.getenv("OPENAI_BASE_URL") or None
-    max_tokens = os.getenv("max_tokens") or None
 
     from langchain_openai import ChatOpenAI
-    return ChatOpenAI(model=model, api_key=api_key, base_url=base_url,max_tokens=max_tokens)
 
 
-# ── Tool functions ────────────────────────────────────────────────────────────
-# Each tool calls the same API functions that the HTTP endpoints use.
-# The LLM never sees raw data and never does arithmetic.
+    kwargs = {
+
+        "model": os.getenv(
+            "LLM_MODEL",
+            "gpt-4o-mini",
+        ),
+
+        "api_key": api_key,
+
+    }
+
+
+    # Optional OpenRouter-compatible endpoint.
+    base_url = os.getenv(
+        "OPENAI_BASE_URL"
+    )
+
+    if base_url:
+
+        kwargs["base_url"] = base_url
+
+
+    # Optional token limit.
+    max_tokens = (
+        os.getenv("OPENAI_MAX_TOKENS")
+        or os.getenv("max_tokens")
+    )
+
+    if max_tokens:
+
+        try:
+
+            kwargs["max_tokens"] = int(
+                max_tokens
+            )
+
+        except ValueError as exc:
+
+            raise RuntimeError(
+                "OPENAI_MAX_TOKENS must be an integer."
+            ) from exc
+
+
+    return ChatOpenAI(
+        **kwargs
+    )
+
+
+# ============================================================
+# DATABASE SESSION
+# ============================================================
 
 def _get_db_session():
-    """Open and return a database session."""
+    """Open a SQLAlchemy database session."""
+
     from db import SessionLocal
+
     return SessionLocal()
 
 
-def tool_list_facilities() -> str:
-    """Return facilities with friendly labels, ids and capacities."""
+# ============================================================
+# JSON HELPERS
+# ============================================================
 
-    from models import ParkingFacility
+def _json_result(value) -> str:
+    """Serialize a tool result into JSON."""
 
-    session = _get_db_session()
-
-    try:
-        facilities = (
-            session.query(ParkingFacility)
-            .order_by(ParkingFacility.name)
-            .all()
-        )
-
-        result = [
-            {
-                "facility_id": facility.facility_id,
-                "display_name": f"Car Park {index:02d}",
-                "capacity": facility.capacity,
-            }
-            for index, facility in enumerate(facilities, start=1)
-        ]
-
-        return json.dumps(result)
-
-    finally:
-        session.close()
+    return json.dumps(
+        value,
+        default=str,
+    )
 
 
-def tool_get_occupancy(facility_id: int, start: str = None, end: str = None) -> str:
-    """
-    Return recent occupancy records for a facility.
-    start and end are optional ISO datetime strings.
-    """
-    from models import OccupancyRecord, ParkingFacility
-    session = _get_db_session()
-    try:
-        facility = session.get(ParkingFacility, facility_id)
-        if facility is None:
-            return json.dumps({"error": f"Facility {facility_id} not found"})
+def _error_result(exc) -> str:
+    """Convert an exception into a safe JSON tool result."""
 
-        q = session.query(OccupancyRecord).filter(
-            OccupancyRecord.facility_id == facility_id
-        )
-        if start:
-            q = q.filter(OccupancyRecord.timestamp >= datetime.fromisoformat(start))
-        if end:
-            q = q.filter(OccupancyRecord.timestamp <= datetime.fromisoformat(end))
+    from fastapi import HTTPException
 
-        records = q.order_by(OccupancyRecord.timestamp.desc()).limit(20).all()
-        return json.dumps({
-            "facility_id": facility_id,
-            "capacity": facility.capacity,
-            "records": [
-                {"timestamp": r.timestamp.isoformat(),
-                 "occupied_spaces": r.occupied_spaces}
-                for r in reversed(records)
-            ],
+
+    if isinstance(exc, HTTPException):
+
+        return _json_result({
+
+            "error": exc.detail,
+
+            "status_code": exc.status_code,
+
         })
+
+
+    return _json_result({
+
+        "error": str(exc),
+
+    })
+
+
+# ============================================================
+# TOOL 1: LIST FACILITIES
+# ============================================================
+
+def tool_list_facilities() -> str:
+    """
+    List available car parks.
+
+    Returns:
+        facility_id
+        original UCI identifier
+        friendly display name
+        capacity
+    """
+
+    session = _get_db_session()
+
+    try:
+
+        from main import list_facilities
+
+        result = list_facilities(
+            session=session
+        )
+
+        return _json_result(
+            result
+        )
+
+
+    except Exception as exc:
+
+        return _error_result(exc)
+
+
     finally:
+
         session.close()
+
+
+# ============================================================
+# TOOL 2: GET OCCUPANCY
+# ============================================================
+
+def tool_get_occupancy(
+    facility_id: int,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+) -> str:
+    """
+    Retrieve historical occupancy readings.
+
+    Parameters:
+        facility_id: integer database facility ID.
+        start: optional ISO date or datetime.
+        end: optional ISO date or datetime.
+    """
+
+    session = _get_db_session()
+
+    try:
+
+        from main import facility_occupancy
+
+        result = facility_occupancy(
+
+            facility_id=facility_id,
+
+            start=start,
+
+            end=end,
+
+            session=session,
+
+        )
+
+        return _json_result(
+            result
+        )
+
+
+    except Exception as exc:
+
+        return _error_result(exc)
+
+
+    finally:
+
+        session.close()
+
+
+# ============================================================
+# TOOL 3: HISTORICAL ANALYSIS
+# ============================================================
 
 def tool_get_analysis(
     facility_id: int,
-    start: str = None,
-    end: str = None
+    start: Optional[str] = None,
+    end: Optional[str] = None,
 ) -> str:
+    """
+    Calculate historical parking analysis.
 
-    """Use the API's same-day analysis implementation."""
+    Uses:
+        First finite difference
+        Peak detection
+        Trapezoidal rule
 
-    from fastapi import HTTPException
+    Each calendar day is analysed independently.
+    """
 
     session = _get_db_session()
 
@@ -144,40 +290,65 @@ def tool_get_analysis(
         from main import facility_analysis
 
         result = facility_analysis(
+
             facility_id=facility_id,
+
             start=start,
+
             end=end,
+
             max_gap=120.0,
+
             session=session,
+
         )
 
-        return json.dumps(result)
+        return _json_result(
+            result
+        )
 
-    except HTTPException as exc:
 
-        return json.dumps({
-            "error": exc.detail
-        })
+    except Exception as exc:
 
-    except ValueError as exc:
+        return _error_result(exc)
 
-        return json.dumps({
-            "error": str(exc)
-        })
 
     finally:
+
         session.close()
 
+
+# ============================================================
+# TOOL 4: PARKING AVAILABILITY
+# ============================================================
 
 def tool_get_availability(
     facility_id: int,
     at: str,
-    as_of: str = None
+    as_of: Optional[str] = None,
 ) -> str:
+    """
+    Estimate parking occupancy at a selected time.
 
-    """Check occupancy using readings from the same calendar day."""
+    Parameters:
+        facility_id:
+            Integer database facility ID.
 
-    from fastapi import HTTPException
+        at:
+            Target ISO datetime.
+
+        as_of:
+            Optional actual recorded reading on the same date.
+
+    Behaviour:
+        Historical time:
+            Uses actual occupancy or interpolation.
+
+        Future time:
+            Uses the Random Forest model, if available.
+
+    The tool uses the same function as the REST API.
+    """
 
     session = _get_db_session()
 
@@ -186,38 +357,46 @@ def tool_get_availability(
         from main import facility_availability
 
         result = facility_availability(
+
             facility_id=facility_id,
+
             at=at,
+
             as_of=as_of,
+
             session=session,
+
         )
 
-        return json.dumps(result)
+        return _json_result(
+            result
+        )
 
-    except HTTPException as exc:
 
-        return json.dumps({
-            "error": exc.detail
-        })
+    except Exception as exc:
 
-    except ValueError as exc:
+        return _error_result(exc)
 
-        return json.dumps({
-            "error": str(exc)
-        })
 
     finally:
+
         session.close()
 
 
+# ============================================================
+# TOOL 5: TIME UNTIL CAPACITY
+# ============================================================
+
 def tool_get_time_to_capacity(
     facility_id: int,
-    as_of: str = None
+    as_of: Optional[str] = None,
 ) -> str:
+    """
+    Estimate how many minutes until predicted occupancy
+    reaches the car park's capacity.
 
-    """Estimate time to full without crossing the daily closing time."""
-
-    from fastapi import HTTPException
+    Uses the forecast curve and NA Engine bisection.
+    """
 
     session = _get_db_session()
 
@@ -226,190 +405,474 @@ def tool_get_time_to_capacity(
         from main import facility_time_to_capacity
 
         result = facility_time_to_capacity(
+
             facility_id=facility_id,
+
             as_of=as_of,
+
             t_end=600.0,
+
             session=session,
+
         )
 
-        return json.dumps(result)
+        return _json_result(
+            result
+        )
 
-    except HTTPException as exc:
 
-        return json.dumps({
-            "error": exc.detail
-        })
+    except Exception as exc:
 
-    except ValueError as exc:
+        return _error_result(exc)
 
-        return json.dumps({
-            "error": str(exc)
-        })
 
     finally:
+
         session.close()
 
 
-# ── LangGraph agent ───────────────────────────────────────────────────────────
+# ============================================================
+# LANGGRAPH GRAPH
+# ============================================================
 
 def _build_graph():
     """
-    Build and return the LangGraph StateGraph.
+    Build the LangGraph StateGraph.
 
-    The graph has two nodes:
-      llm_node  - calls the LLM with the current messages; if it returns a
-                  tool_call, we route to tool_node; otherwise we finish.
-      tool_node - runs the requested tool function and appends the result
-                  as a ToolMessage.
+    Nodes:
+        llm_node:
+            The LLM decides whether to answer or call a tool.
 
-    The LLM receives a list of tool schemas so it knows what it can call.
+        tool_node:
+            Executes the requested Python tool.
+
+    The graph continues until the LLM produces a final response.
     """
-    from langgraph.graph import StateGraph, END
-    from langgraph.graph.message import add_messages
-    from langchain_core.messages import SystemMessage, ToolMessage
-    from langchain_core.tools import tool
+
     from typing import Annotated
     from typing_extensions import TypedDict
 
-    # ── Define tools as LangChain @tool functions ─────────────────────────────
-    # Each wraps one of the tool_ functions above.
+    from langchain_core.messages import (
+        SystemMessage,
+        ToolMessage,
+    )
+
+    from langchain_core.tools import tool
+
+    from langgraph.graph import (
+        StateGraph,
+        END,
+    )
+
+    from langgraph.graph.message import add_messages
+
+
+    # --------------------------------------------------------
+    # TOOL DEFINITIONS
+    # --------------------------------------------------------
 
     @tool
     def list_facilities() -> str:
-        """List parking facilities with friendly labels, IDs and capacities."""
+        """
+        List parking facilities with friendly names,
+        integer IDs and total capacities.
+        """
+
         return tool_list_facilities()
 
-    @tool
-    def get_occupancy(facility_id: int, start: str = None, end: str = None) -> str:
-        """
-        Get recent occupancy readings for a facility.
-        facility_id: integer id. start, end: optional ISO datetime strings.
-        """
-        return tool_get_occupancy(facility_id, start, end)
 
     @tool
-    def get_analysis(facility_id: int, start: str = None, end: str = None) -> str:
+    def get_occupancy(
+        facility_id: int,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> str:
         """
-        Get rates of change, peak times, and accumulated utilization for a facility.
-        facility_id: integer id. start, end: optional ISO datetime strings.
+        Get historical parking occupancy readings.
+
+        facility_id:
+            Integer ID returned by list_facilities.
+
+        start:
+            Optional starting date or ISO datetime.
+
+        end:
+            Optional ending date or ISO datetime.
         """
-        return tool_get_analysis(facility_id, start, end)
+
+        return tool_get_occupancy(
+            facility_id,
+            start,
+            end,
+        )
+
+
+    @tool
+    def get_analysis(
+        facility_id: int,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> str:
+        """
+        Analyse the historical parking activity of a facility.
+
+        Returns:
+            Filling rates
+            Busiest times
+            Accumulated parking utilization
+
+        Dates are analysed separately.
+        """
+
+        return tool_get_analysis(
+            facility_id,
+            start,
+            end,
+        )
+
 
     @tool
     def get_availability(
-    facility_id: int,
-    at: str,
-    as_of: str = None
+        facility_id: int,
+        at: str,
+        as_of: Optional[str] = None,
     ) -> str:
         """
-        Check whether parking spaces are likely available.
+        Estimate parking occupancy at a target datetime.
 
-        facility_id: integer facility ID.
-        at: target ISO datetime between 08:00 and 16:30.
-        as_of: optional actual reading timestamp on the same date.
-        Never combine readings from different dates.
+        facility_id:
+            Integer ID returned by list_facilities.
+
+        at:
+            Target ISO datetime.
+
+        as_of:
+            Optional actual reading on the same date.
+
+        Future targets use the trained ML model when available.
         """
-        return tool_get_availability(facility_id, at, as_of)
+
+        return tool_get_availability(
+            facility_id,
+            at,
+            as_of,
+        )
 
 
     @tool
     def get_time_to_capacity(
-    facility_id: int,
-    as_of: str = None
+        facility_id: int,
+        as_of: Optional[str] = None,
     ) -> str:
         """
-        Estimate minutes until the car park reaches capacity.
+        Estimate the time until predicted occupancy
+        reaches facility capacity.
 
-        facility_id: integer facility ID.
-        as_of: optional known reading timestamp.
-        The calculation cannot continue beyond 16:30.
+        facility_id:
+            Integer database facility ID.
+
+        as_of:
+            Optional actual recorded anchor datetime.
         """
-        return tool_get_time_to_capacity(facility_id, as_of)
+
+        return tool_get_time_to_capacity(
+            facility_id,
+            as_of,
+        )
+
+
+    # --------------------------------------------------------
+    # TOOL REGISTRY
+    # --------------------------------------------------------
 
     tools = [
+
         list_facilities,
+
         get_occupancy,
+
         get_analysis,
+
         get_availability,
+
         get_time_to_capacity,
+
     ]
 
-    # Map tool name -> callable so tool_node can dispatch by name.
-    tool_map = {t.name: t for t in tools}
 
-    llm = _make_llm().bind_tools(tools)
+    tool_map = {
+        selected_tool.name: selected_tool
+        for selected_tool in tools
+    }
 
-    # ── State definition ──────────────────────────────────────────────────────
-    # The graph state is just a list of messages.
-    # add_messages is a reducer: appends new messages instead of replacing.
-    class State(TypedDict):
-        messages: Annotated[list, add_messages]
 
-    SYSTEM_PROMPT = (
-    "You are SmartPark assistant. You help users understand parking "
-    "occupancy using numerical methods.\n"
-    "Rules:\n"
-    "- Always use the provided tools to get numbers. Never compute yourself.\n"
-    "- If the forecast source is 'placeholder', clearly tell the user "
-    "that the trained ML model is not connected yet.\n"
-    "- The dataset contains historical daytime readings, not live data.\n"
-    "- Never combine readings from different calendar days.\n"
-    "- Stay within the documented 08:00 to 16:30 operating window.\n"
-    "- Use friendly Car Park labels returned by list_facilities.\n"
-    "- Be concise and factual."
+    # Bind tools to the LLM.
+    llm = _make_llm().bind_tools(
+        tools
     )
 
-    # ── Graph nodes ───────────────────────────────────────────────────────────
+
+    # --------------------------------------------------------
+    # GRAPH STATE
+    # --------------------------------------------------------
+
+    class State(TypedDict):
+
+        messages: Annotated[
+            list,
+            add_messages,
+        ]
+
+
+    # --------------------------------------------------------
+    # SYSTEM PROMPT
+    # --------------------------------------------------------
+
+    SYSTEM_PROMPT = (
+
+        "You are the SmartPark assistant. You help users understand "
+        "historical parking activity and occupancy forecasts.\n"
+
+        "Rules:\n"
+
+        "- Always use the provided tools for parking values and calculations.\n"
+
+        "- Never perform numerical calculations yourself.\n"
+
+        "- The Birmingham dataset contains historical records from 2016. "
+        "It is not live parking data.\n"
+
+        "- Never claim that SmartPark knows current real-world parking availability.\n"
+
+        "- Future predictions are historical-data-based simulations made "
+        "from an actual same-day anchor reading.\n"
+
+        "- Never combine readings from different calendar dates.\n"
+
+        "- Supported operating hours are 08:00 to 16:30.\n"
+
+        "- Clearly distinguish observed readings, interpolation, ML model "
+        "predictions and placeholder predictions.\n"
+
+        "- If source is 'placeholder', explain that the trained ML model "
+        "was not used for that result.\n"
+
+        "- Use the friendly car park names returned by list_facilities.\n"
+
+        "- Be concise, clear and factual."
+
+    )
+
+
+    # --------------------------------------------------------
+    # LLM NODE
+    # --------------------------------------------------------
 
     def llm_node(state: State):
-        """Call the LLM. Prepend the system message on first call."""
+        """Invoke the LLM with the current conversation."""
+
         messages = state["messages"]
-        if not any(hasattr(m, "type") and m.type == "system" for m in messages):
-            messages = [SystemMessage(content=SYSTEM_PROMPT)] + messages
-        response = llm.invoke(messages)
-        return {"messages": [response]}
+
+
+        has_system_message = any(
+            getattr(message, "type", None) == "system"
+            for message in messages
+        )
+
+
+        if not has_system_message:
+
+            messages = [
+                SystemMessage(
+                    content=SYSTEM_PROMPT
+                )
+            ] + messages
+
+
+        response = llm.invoke(
+            messages
+        )
+
+
+        return {
+            "messages": [response]
+        }
+
+
+    # --------------------------------------------------------
+    # TOOL NODE
+    # --------------------------------------------------------
 
     def tool_node(state: State):
-        """Run every tool call in the last LLM message and return results."""
-        last = state["messages"][-1]
+        """Execute the tools requested by the LLM."""
+
+        last_message = state["messages"][-1]
+
         results = []
-        for call in last.tool_calls:
-            fn   = tool_map[call["name"]]
-            args = call["args"]
-            out  = fn.invoke(args)
-            results.append(
-                ToolMessage(content=str(out), tool_call_id=call["id"])
+
+
+        for call in last_message.tool_calls:
+
+            selected_tool = tool_map.get(
+                call["name"]
             )
-        return {"messages": results}
+
+
+            if selected_tool is None:
+
+                output = _json_result({
+                    "error": f"Unknown tool: {call['name']}"
+                })
+
+            else:
+
+                try:
+
+                    output = selected_tool.invoke(
+                        call["args"]
+                    )
+
+                except Exception as exc:
+
+                    output = _error_result(
+                        exc
+                    )
+
+
+            results.append(
+
+                ToolMessage(
+
+                    content=str(output),
+
+                    tool_call_id=call["id"],
+
+                )
+
+            )
+
+
+        return {
+            "messages": results
+        }
+
+
+    # --------------------------------------------------------
+    # GRAPH ROUTING
+    # --------------------------------------------------------
 
     def should_continue(state: State):
-        """Route: if the last message has tool calls, go to tool_node; else END."""
-        last = state["messages"][-1]
-        if hasattr(last, "tool_calls") and last.tool_calls:
+        """Route to tool execution when the LLM requests a tool."""
+
+        last_message = state["messages"][-1]
+
+        if getattr(
+            last_message,
+            "tool_calls",
+            None,
+        ):
+
             return "tool_node"
+
+
         return END
 
-    # ── Build the graph ───────────────────────────────────────────────────────
+
+    # --------------------------------------------------------
+    # BUILD GRAPH
+    # --------------------------------------------------------
+
     graph = StateGraph(State)
-    graph.add_node("llm_node",  llm_node)
-    graph.add_node("tool_node", tool_node)
-    graph.set_entry_point("llm_node")
-    graph.add_conditional_edges("llm_node", should_continue)
-    graph.add_edge("tool_node", "llm_node")
+
+    graph.add_node(
+        "llm_node",
+        llm_node,
+    )
+
+    graph.add_node(
+        "tool_node",
+        tool_node,
+    )
+
+
+    graph.set_entry_point(
+        "llm_node"
+    )
+
+
+    graph.add_conditional_edges(
+        "llm_node",
+        should_continue,
+    )
+
+
+    graph.add_edge(
+        "tool_node",
+        "llm_node",
+    )
+
 
     return graph.compile()
 
 
-# ── Public entry point ────────────────────────────────────────────────────────
+# ============================================================
+# PUBLIC ENTRY POINT
+# ============================================================
 
 def run_agent(user_message: str) -> str:
     """
-    Run the agent with a single user message and return its text reply.
-    Raises RuntimeError if OPENAI_API_KEY is not set.
+    Run SmartPark's assistant.
+
+    Parameters:
+        user_message: User's question.
+
+    Returns:
+        Final LLM response as a string.
+
+    Raises:
+        RuntimeError if OPENAI_API_KEY is missing.
     """
+
+    if (
+        not isinstance(user_message, str)
+        or not user_message.strip()
+    ):
+
+        raise ValueError(
+            "Message cannot be empty."
+        )
+
+
     from langchain_core.messages import HumanMessage
 
-    app = _build_graph()
-    state = app.invoke({"messages": [HumanMessage(content=user_message)]})
-    # The last message is the LLM's final reply.
-    return state["messages"][-1].content
+
+    graph = _build_graph()
+
+
+    state = graph.invoke({
+
+        "messages": [
+
+            HumanMessage(
+                content=user_message
+            )
+
+        ]
+
+    })
+
+
+    final_message = state["messages"][-1]
+
+    content = getattr(
+        final_message,
+        "content",
+        "",
+    )
+
+
+    if isinstance(content, str):
+        return content
+
+
+    return str(content)
