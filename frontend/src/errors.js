@@ -15,6 +15,14 @@ const FRIENDLY_ERRORS = {
     "The times and the car counts don't line up. Check the rows you entered.",
   "f(a) and f(b) have the same sign: no root guaranteed":
     "With these numbers the car park does not reach its total within the window you set.",
+  "Failed to fetch":
+    "Can't reach the server. Check that the backend is running, then try again.",
+  "NetworkError":
+    "Can't reach the server. Check that the backend is running, then try again.",
+  "Need at least 2 readings on the same day":
+    "There are not enough readings for this car park on that day. Try another day.",
+  "No readings exist for this car park":
+    "There are no readings for this car park on that day. Try another day.",
 };
 
 export function friendlyError(raw) {

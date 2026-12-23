@@ -13,8 +13,10 @@ Historical-data rules:
 - The frontend receives friendly Car Park display names.
 """
 
+import mimetypes
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time
+from pathlib import Path
 from typing import Optional
 
 from fastapi import (
@@ -26,15 +28,19 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 import na_engine as na
+import ml_model
 
 from db import get_session, create_all_tables
 
 from forecast import (
     get_forecast_function,
+    first_time_at,
+    full_level,
     _to_minutes,
     STATUS_LIMITED_THRESHOLD,
     STATUS_FULL_THRESHOLD,
@@ -368,12 +374,12 @@ def _minutes_until_full(
     session: Session,
 ):
     """
-    Search for the time-to-capacity root.
+    Find the first time the forecast reaches its "full" level.
 
     The search window ends at 16:30 on the anchor's date.
     """
 
-    forecast, _source = get_forecast_function(
+    forecast, source = get_forecast_function(
         facility_id,
         anchor_time,
         session,
@@ -393,12 +399,11 @@ def _minutes_until_full(
     )
 
 
-    return na.time_to_capacity(
+    return first_time_at(
         forecast,
-        capacity,
-        t_start=0.0,
-        t_end=remaining_minutes,
-    )
+        full_level(source) * capacity,
+        remaining_minutes,
+    ), source
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1134,6 +1139,7 @@ def facility_availability(
 
 
         source = "interpolated"
+        typical_error = 0.0
 
 
     # ───────────────────────────────────────────────────────────────────────
@@ -1159,6 +1165,15 @@ def facility_availability(
 
         predicted_occupancy = forecast(
             minutes_ahead
+        )
+
+
+        # Only the trained model has a measured error.
+        typical_error = (
+            ml_model.typical_error_share(minutes_ahead)
+            * facility.capacity
+            if source == "model"
+            else None
         )
 
 
@@ -1190,6 +1205,11 @@ def facility_availability(
     if (
         spaces_left
         <= STATUS_FULL_THRESHOLD * facility.capacity
+        or (
+            source == "model"
+            and predicted_occupancy
+            >= full_level(source) * facility.capacity
+        )
     ):
 
         status = "likely full"
@@ -1209,7 +1229,7 @@ def facility_availability(
     # Time until full: anchor to today's closing time
     # ───────────────────────────────────────────────────────────────────────
 
-    minutes_until_full = _minutes_until_full(
+    minutes_until_full, fill_source = _minutes_until_full(
         facility_id,
         facility.capacity,
         as_of_dt,
@@ -1240,6 +1260,16 @@ def facility_availability(
         "status": status,
 
         "source": source,
+
+        # Average miss at this distance, in spaces. None if not measured.
+        "typical_error": (
+            round(typical_error, 1)
+            if typical_error is not None
+            else None
+        ),
+
+        # Share of capacity that minutes_until_full refers to.
+        "full_level": full_level(fill_source),
 
         "minutes_until_full": (
             round(minutes_until_full, 2)
@@ -1351,18 +1381,17 @@ def facility_time_to_capacity(
 
         minutes = (
             0.0
-            if forecast(0.0) >= facility.capacity
+            if forecast(0.0) >= full_level(source) * facility.capacity
             else None
         )
 
 
     else:
 
-        minutes = na.time_to_capacity(
+        minutes = first_time_at(
             forecast,
-            facility.capacity,
-            t_start=0.0,
-            t_end=search_window,
+            full_level(source) * facility.capacity,
+            search_window,
         )
 
 
@@ -1385,6 +1414,9 @@ def facility_time_to_capacity(
         ),
 
         "forecast_source": source,
+
+        # Share of capacity that minutes_to_full refers to.
+        "full_level": full_level(source),
 
     }
 
@@ -1530,3 +1562,23 @@ async def chat(
                 )
             },
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SECTION 10: WEBSITE
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Serve the built frontend, so one server runs the whole project (see run.py).
+# This stays last: the API routes above are matched first.
+WEBSITE = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+if WEBSITE.is_dir():
+
+    # Some Windows PCs list .js as plain text, which browsers refuse to run.
+    mimetypes.add_type("text/javascript", ".js")
+
+    app.mount(
+        "/",
+        StaticFiles(directory=WEBSITE, html=True),
+        name="website",
+    )

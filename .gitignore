@@ -7,3 +7,5 @@ data/
 SmartPark_Context.md
 *.db
 dist/
+*.joblib
+parking+birmingham.zip

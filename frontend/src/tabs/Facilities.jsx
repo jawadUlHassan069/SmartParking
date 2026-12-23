@@ -1,438 +1,132 @@
-/** Past activity at one car park. Shows same-day history only. */
+/**
+ * Car parks tab — every car park as a bay in a parking lot, at one moment
+ * of one recorded day. Choosing a bay opens that car park's whole day.
+ */
 
-import { useState, useEffect } from "react";
-
-import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ReferenceDot,
-  ResponsiveContainer,
-} from "recharts";
+import { useEffect, useState } from "react";
 
 import { apiFetch } from "../api";
-import { useAuth } from "../AuthContext";
-import { timeToMinutes } from "../timeUtils";
-
-import {
-  wholeNumber,
-  formatTime,
-  averageCars,
-  DATA_START,
-  DATA_END,
-} from "../format";
-
 import { friendlyError } from "../errors";
+import {
+  formatCount, formatDay, formatTime, readAvailability, DATA_START, DATA_END,
+} from "../format";
+import ClockField from "../ClockField";
+import ParkingLot from "../ParkingLot";
+import SlotDetail from "../SlotDetail";
 
-
-const OPEN_TIME = "08:00";
-const CLOSE_TIME = "16:30";
-
-
-function displayName(facility) {
-  return facility?.display_name || "Selected car park";
+/** One car park at one moment. "No data" is an answer, not a failure. */
+async function loadSlot(facility, at, signal) {
+  try {
+    const data = await apiFetch(
+      `/facilities/${facility.facility_id}/availability?at=${at}`, { signal });
+    return readAvailability(data);
+  } catch (e) {
+    if (e.status !== 400) throw e;
+    return {
+      note: e.message.includes("before the first")
+        ? "No reading yet at this time"
+        : "No readings on this day",
+    };
+  }
 }
 
-
 export default function Facilities() {
-
-  const { askAssistant } = useAuth();
-
-  const [facilities, setFacilities] = useState([]);
-  const [loadingFac, setLoadingFac] = useState(true);
-  const [facError, setFacError] = useState(null);
-
-  const [selectedId, setSelectedId] = useState("");
-  const [dateStr, setDateStr] = useState(DATA_START);
-
-  const [day, setDay] = useState(null);
-
-  const [loading, setLoading] = useState(false);
+  const [facilities, setFacilities] = useState(null);
+  const [day, setDay] = useState(DATA_START);
+  const [time, setTime] = useState("12:00");
+  const [board, setBoard] = useState({ slots: {}, at: null });
+  const [selectedId, setSelectedId] = useState(null);
   const [error, setError] = useState(null);
 
+  const at = `${day}T${time}:00`;
 
-  // Load facilities.
   useEffect(() => {
-
-    apiFetch("/facilities")
-      .then((data) => {
-
-        setFacilities(data);
-
-        if (data.length > 0) {
-          setSelectedId(String(data[0].facility_id));
-        }
-
-      })
-      .catch((e) => setFacError(e.message))
-      .finally(() => setLoadingFac(false));
-
+    apiFetch("/facilities").then(setFacilities).catch((e) => setError(e.message));
   }, []);
 
+  useEffect(() => {
+    if (!facilities || !day) return undefined;
+    const control = new AbortController();
 
-  const facility = facilities.find(
-    (f) => String(f.facility_id) === selectedId
-  );
+    Promise.all(facilities.map((f) => loadSlot(f, at, control.signal)))
+      .then((answers) => {
+        const slots = {};
+        facilities.forEach((f, i) => { slots[f.facility_id] = answers[i]; });
+        setBoard({ slots, at });
+        setError(null);
+      })
+      .catch((e) => { if (e.name !== "AbortError") setError(e.message); });
 
+    return () => control.abort();
+  }, [facilities, day, at]);
 
-  async function loadDay() {
-
-    if (!selectedId || !dateStr || !facility) return;
-
-    setLoading(true);
-    setError(null);
-    setDay(null);
-
-    const range =
-      `start=${dateStr}T00:00:00&end=${dateStr}T23:59:59`;
-
-    try {
-
-      const [occ, ana] = await Promise.all([
-
-        apiFetch(
-          `/facilities/${selectedId}/occupancy?${range}`
-        ),
-
-        apiFetch(
-          `/facilities/${selectedId}/analysis?${range}&max_gap=120`
-        ),
-
-      ]);
-
-      // Retain the original observations in the database,
-      // but show only the documented operating window.
-      const records = occ.records.filter((record) => {
-
-        const clock = record.timestamp.slice(11, 16);
-
-        return clock >= OPEN_TIME && clock <= CLOSE_TIME;
-
-      });
-
-
-      setDay({
-
-        records,
-        analysis: ana,
-
-        name: displayName(facility),
-
-        capacity: facility.capacity,
-
-        date: dateStr,
-
-      });
-
-    } catch (e) {
-
-      setError(e.message);
-
-    } finally {
-
-      setLoading(false);
-
-    }
-  }
-
-
-  if (loadingFac) {
-    return <p className="loading">Loading car parks…</p>;
-  }
-
-
-  if (facError) {
-    return (
-      <div className="result error">
-        {friendlyError(facError)}
-      </div>
-    );
-  }
-
-
+  if (error && !facilities) return <div className="result error">{friendlyError(error)}</div>;
+  if (!facilities) return <p className="loading">Loading car parks</p>;
   if (facilities.length === 0) {
-
     return (
-      <div className="card">
-
-        <div className="notice">
-          No data yet. Run{" "}
-          <code>python load_data.py</code> in{" "}
-          <code>backend/</code>, then refresh.
-        </div>
-
+      <div className="notice">
+        There are no car parks yet. Put <code>dataset.csv</code> in <code>backend/data/</code>,
+        run <code>python load_data.py</code> in <code>backend/</code>, then refresh this page.
       </div>
     );
   }
 
+  // Until the new answers arrive, show no numbers rather than the old ones.
+  const slots = board.at === at ? board.slots : {};
+  const known = Object.values(slots).filter((s) => s.free !== undefined);
+  const free = known.reduce((sum, s) => sum + s.free, 0);
+  const total = known.reduce((sum, s) => sum + s.capacity, 0);
+  const selected = facilities.find((f) => f.facility_id === selectedId);
 
-  // Prepare daily summary.
-  let summary = null;
-
-
-  if (day && day.records.length > 0) {
-
-    const chart = day.records.map((record) => ({
-
-      time: record.timestamp.substring(11, 16),
-
-      cars: wholeNumber(record.occupied_spaces),
-
-    }));
-
-
-    const busiest = chart.reduce(
-      (best, item) => (
-        item.cars > best.cars ? item : best
-      )
-    );
-
-
-    const times = chart.map(
-      (item) => timeToMinutes(item.time)
-    );
-
-
-    const average = averageCars(
-      day.analysis.utilization_space_hours ?? 0,
-      times
-    );
-
-
-    const rates = day.analysis.rates_per_minute || [];
-
-    let fastest = null;
-
-
-    if (
-      rates.length > 0 &&
-      rates.length === chart.length - 1
-    ) {
-
-      const i = rates.indexOf(Math.max(...rates));
-
-      if (rates[i] > 0) {
-
-        fastest = {
-
-          from: chart[i].time,
-
-          to: chart[i + 1].time,
-
-          perHour: wholeNumber(rates[i] * 60),
-
-        };
-
-      }
-
-    }
-
-
-    summary = {
-      chart,
-      busiest,
-      average,
-      fastest,
-    };
-
+  let summary = "Loading";
+  if (board.at === at) {
+    summary = known.length > 0
+      ? `${formatCount(free)} of ${formatCount(total)} spaces were free, across the ${known.length} car parks with readings.`
+      : `No readings at ${formatTime(time)} on ${formatDay(day)}. Try another time or day.`;
   }
-
 
   return (
-
     <>
-
-      <div className="card">
-
-        <h2>How busy was a car park?</h2>
-
-        <p className="help">
-          Explore historical records from 4 Oct to 19 Dec 2016,
-          between 8:00 AM and 4:30 PM.
-        </p>
-
-
+      <section className="lot-head">
+        <div>
+          <h1>Where was there space to park?</h1>
+          <p className="help">
+            Recorded in Birmingham, 4 Oct to 19 Dec 2016. This is not live availability.
+          </p>
+        </div>
         <div className="form-row">
-
-          <label>
-            Car park
-
-            <select
-              value={selectedId}
-              onChange={(e) => {
-                setSelectedId(e.target.value);
-                setDay(null);
-              }}
-            >
-
-              {facilities.map((f) => (
-
-                <option
-                  key={f.facility_id}
-                  value={f.facility_id}
-                >
-                  {displayName(f)} ({f.capacity} spaces)
-                </option>
-
-              ))}
-
-            </select>
-
-          </label>
-
-
           <label>
             Day
-
-            <input
-              type="date"
-              min={DATA_START}
-              max={DATA_END}
-              value={dateStr}
-              onChange={(e) => {
-                setDateStr(e.target.value);
-                setDay(null);
-              }}
-            />
-
+            <input type="date" min={DATA_START} max={DATA_END} value={day}
+                   onChange={(e) => { if (e.target.value) setDay(e.target.value); }} />
           </label>
-
-
-          <button
-            className="btn"
-            onClick={loadDay}
-            disabled={loading || !selectedId}
-          >
-            {loading ? "Loading…" : "Show this day"}
-          </button>
-
+          <ClockField label="Time" value={time} onChange={setTime} />
         </div>
+      </section>
 
-      </div>
+      {error && <div className="result error">{friendlyError(error)}</div>}
 
+      <p className="lot-summary" aria-live="polite">{summary}</p>
 
-      {error && (
+      <ParkingLot
+        facilities={facilities} slots={slots} selectedId={selectedId}
+        onSelect={(id) => setSelectedId(id === selectedId ? null : id)}
+      >
+        {selected && (
+          <SlotDetail
+            key={selected.facility_id}
+            facility={selected} slot={slots[selected.facility_id]}
+            day={day} time={time} onClose={() => setSelectedId(null)}
+          />
+        )}
+      </ParkingLot>
 
-        <div className="result error">
-          {friendlyError(error)}
-        </div>
-
-      )}
-
-
-      {day && !summary && (
-
-        <div className="notice">
-          No readings during the documented hours for that day.
-          Try another day.
-        </div>
-
-      )}
-
-
-      {summary && (
-
-        <div className="card">
-
-          <h2>Summary of the day</h2>
-
-
-          <div className="result">
-
-            <div className="big">
-              Busiest at{" "}
-              {formatTime(summary.busiest.time)}, with{" "}
-              {summary.busiest.cars} cars
-            </div>
-
-
-            <p>
-              On average, about{" "}
-              <strong>
-                {summary.average} of {day.capacity} spaces
-              </strong>{" "}
-              were in use.
-            </p>
-
-
-            {summary.fastest && (
-
-              <p>
-
-                It filled fastest between{" "}
-
-                {formatTime(summary.fastest.from)} and{" "}
-
-                {formatTime(summary.fastest.to)}, at about{" "}
-
-                {summary.fastest.perHour} cars per hour.
-
-              </p>
-
-            )}
-
-          </div>
-
-
-          <ResponsiveContainer width="100%" height={260}>
-
-            <LineChart data={summary.chart}>
-
-              <CartesianGrid strokeDasharray="3 3" />
-
-              <XAxis
-                dataKey="time"
-                tickFormatter={formatTime}
-              />
-
-              <YAxis
-                domain={[0, day.capacity]}
-                allowDecimals={false}
-              />
-
-              <Tooltip labelFormatter={formatTime} />
-
-              <Line
-                type="linear"
-                dataKey="cars"
-                stroke="#0f3460"
-                dot={false}
-                name="Cars parked"
-              />
-
-              <ReferenceDot
-                x={summary.busiest.time}
-                y={summary.busiest.cars}
-                r={6}
-                fill="#e74c3c"
-              />
-
-            </LineChart>
-
-          </ResponsiveContainer>
-
-
-          <button
-            className="btn secondary"
-            onClick={() => askAssistant(
-
-              `Explain simply: ${day.name} on ${day.date} ` +
-              `was busiest at ${formatTime(summary.busiest.time)} ` +
-              `with ${summary.busiest.cars} cars.`
-
-            )}
-          >
-            Ask the assistant about this
-          </button>
-
-        </div>
-
-      )}
-
+      <ul className="legend">
+        <li><span className="key available" />Has space</li>
+        <li><span className="key limited" />Nearly full, 10% or less left</li>
+        <li><span className="key full" />Full</li>
+        <li>Each bay is one car park. Each car mark is 10% of its spaces.</li>
+      </ul>
     </>
-
   );
 }

@@ -27,13 +27,14 @@ import {
   formatTime,
   formatDuration,
   averageCars,
+  OPEN_TIME,
+  CLOSE_TIME,
 } from "../format";
 
 import { friendlyError } from "../errors";
+import ClockField from "../ClockField";
 
 
-const OPEN_TIME = "08:00";
-const CLOSE_TIME = "16:30";
 const CLOSE_MINUTES = timeToMinutes(CLOSE_TIME);
 
 
@@ -154,6 +155,12 @@ function FullnessCard() {
       setResult(null);
       setError(null);
     };
+  }
+
+
+  // The clock hands back a value, not an input event.
+  function setTime(key) {
+    return (value) => change(key)({ target: { value } });
   }
 
 
@@ -308,18 +315,11 @@ function FullnessCard() {
 
         <Step number="1" title="First count">
 
-          <label>
-            Time
-
-            <input
-              type="time"
-              min={OPEN_TIME}
-              max={CLOSE_TIME}
-              value={form.t0}
-              onChange={change("t0")}
-              required
-            />
-          </label>
+          <ClockField
+            label="Time"
+            value={form.t0}
+            onChange={setTime("t0")}
+          />
 
 
           <label>
@@ -340,18 +340,11 @@ function FullnessCard() {
 
         <Step number="2" title="Second count (later)">
 
-          <label>
-            Time
-
-            <input
-              type="time"
-              min={OPEN_TIME}
-              max={CLOSE_TIME}
-              value={form.t1}
-              onChange={change("t1")}
-              required
-            />
-          </label>
+          <ClockField
+            label="Time"
+            value={form.t1}
+            onChange={setTime("t1")}
+          />
 
 
           <label>
@@ -372,18 +365,11 @@ function FullnessCard() {
 
         <Step number="3" title="What do you want to know?">
 
-          <label>
-            Time to check
-
-            <input
-              type="time"
-              min={OPEN_TIME}
-              max={CLOSE_TIME}
-              value={form.t}
-              onChange={change("t")}
-              required
-            />
-          </label>
+          <ClockField
+            label="Time to check"
+            value={form.t}
+            onChange={setTime("t")}
+          />
 
 
           <label>
@@ -523,8 +509,9 @@ function DayReviewCard() {
     setResult(null);
 
 
-    if (rows.length < 2) {
-      setError("Enter at least two readings.");
+    // A peak needs a reading before it and one after it.
+    if (rows.length < 3) {
+      setError("Enter at least three readings.");
       return;
     }
 
@@ -656,7 +643,7 @@ function DayReviewCard() {
       <h2>Summarise a day</h2>
 
       <p className="help">
-        Enter readings from earliest to latest. Keep all
+        Enter at least three readings, from earliest to latest. Keep all
         readings on the same day and between 8:00 AM and
         4:30 PM, or use the example.
       </p>
@@ -670,7 +657,7 @@ function DayReviewCard() {
             <tr>
               <th>Time</th>
               <th>Cars parked</th>
-              <th></th>
+              <th><span className="sr-only">Remove</span></th>
             </tr>
           </thead>
 
@@ -682,15 +669,13 @@ function DayReviewCard() {
               <tr key={index}>
 
                 <td>
-                  <input
-                    type="time"
-                    min={OPEN_TIME}
-                    max={CLOSE_TIME}
+                  <ClockField
+                    label={`Time of reading ${index + 1}`}
+                    hideLabel
                     value={row.time}
-                    onChange={(event) =>
-                      setCell(index, "time", event.target.value)
+                    onChange={(value) =>
+                      setCell(index, "time", value)
                     }
-                    required
                   />
                 </td>
 
@@ -698,6 +683,7 @@ function DayReviewCard() {
                 <td>
                   <input
                     type="number"
+                    aria-label={`Cars parked at reading ${index + 1}`}
                     min="0"
                     step="any"
                     value={row.cars}
@@ -713,7 +699,7 @@ function DayReviewCard() {
                   <button
                     type="button"
                     className="btn secondary small"
-                    disabled={rows.length <= 2}
+                    disabled={rows.length <= 3}
                     onClick={() =>
                       update(
                         rows.filter(
@@ -787,9 +773,9 @@ function DayReviewCard() {
 
           <ResponsiveContainer width="100%" height={220}>
 
-            <LineChart data={chartData}>
+            <LineChart data={chartData} margin={{ top: 12, right: 12 }}>
 
-              <CartesianGrid strokeDasharray="3 3" />
+              <CartesianGrid stroke="#d3d3cb" vertical={false} />
 
               <XAxis
                 dataKey="time"
@@ -803,7 +789,8 @@ function DayReviewCard() {
               <Line
                 type="linear"
                 dataKey="cars"
-                stroke="#0f3460"
+                stroke="#33342f"
+                strokeWidth={2.5}
                 name="Cars parked"
                 dot
               />
@@ -814,7 +801,9 @@ function DayReviewCard() {
                   x={peakPoint.time}
                   y={peakPoint.cars}
                   r={6}
-                  fill="#e74c3c"
+                  fill="#f5b800"
+                  stroke="#33342f"
+                  strokeWidth={2}
                 />
               )}
 
@@ -878,6 +867,12 @@ function FullWhenCard() {
       setResult(null);
       setError(null);
     };
+  }
+
+
+  // The clock hands back a value, not an input event.
+  function setTime(key) {
+    return (value) => change(key)({ target: { value } });
   }
 
 
@@ -1005,18 +1000,11 @@ function FullWhenCard() {
 
         <Step number="1" title="Starting point">
 
-          <label>
-            Time
-
-            <input
-              type="time"
-              min={OPEN_TIME}
-              max={CLOSE_TIME}
-              value={form.now}
-              onChange={change("now")}
-              required
-            />
-          </label>
+          <ClockField
+            label="Time"
+            value={form.now}
+            onChange={setTime("now")}
+          />
 
 
           <label>
@@ -1145,6 +1133,7 @@ function FullWhenCard() {
 export default function Calculator() {
   return (
     <>
+      <h1>Work it out from your own counts</h1>
       <FullnessCard />
       <DayReviewCard />
       <FullWhenCard />

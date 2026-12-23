@@ -124,6 +124,27 @@ Interactive docs: `http://127.0.0.1:8000/docs`
 
 </details>
 
+## Running the whole app
+
+You need Python 3.13 (not 3.14) and Node.js.
+
+1. Put `dataset.csv` (UCI Parking Birmingham) and `smartpark_model.joblib` in
+   `backend/data/`. Neither is in git. Without the model file, forecasts use a
+   straight line.
+2. Double-click `start.bat`, or run `py -3.13 run.py`.
+
+The first run needs internet and takes a few minutes. It installs everything,
+creates `backend/.env`, loads the dataset and builds the website. After that it
+starts offline. The app opens at `http://127.0.0.1:8000`. Press Ctrl+C in its
+window to stop it.
+
+The assistant also needs `OPENAI_API_KEY` in `backend/.env`.
+
+To work on the frontend with live reload, keep `start.bat` running and run
+`npm run dev` in `frontend/`.
+
+
+
 ## 📁 Layout
 
 ```text

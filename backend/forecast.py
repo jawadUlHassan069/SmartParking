@@ -1,8 +1,9 @@
 """
-SmartPark - Same-day forecasting placeholder.
+SmartPark - Same-day forecasting.
 
-Uses the latest one or two readings from the anchor's calendar day
-to generate a straight-line occupancy forecast.
+Uses the trained model (ml_model.py) when its file is present and the car
+park was in its training data. Otherwise uses the latest one or two readings
+from the anchor's calendar day to generate a straight-line forecast.
 
 Rules:
 - Never use readings from a previous day.
@@ -12,14 +13,14 @@ Rules:
 - Do not clip the forecast at capacity because bisection needs
   to detect when the forecast crosses the capacity threshold.
 
-The trained ML model will replace the placeholder later.
-The public function signature will remain unchanged.
+The public function signature is the same for both sources.
 """
 
 from datetime import datetime, time
 import math
 
 import na_engine as na
+import ml_model
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -36,6 +37,47 @@ CLOSING_TIME = time(16, 30)
 
 STATUS_LIMITED_THRESHOLD = 0.10
 STATUS_FULL_THRESHOLD = 0.0
+
+# Time-to-full looks for the first crossing in steps of this many minutes.
+SEARCH_STEP_MINUTES = 5.0
+
+
+def full_level(source: str) -> float:
+    """
+    Share of capacity that counts as full for a forecast source.
+
+    The straight line can reach 100%. The trained model almost never outputs
+    exactly 100%, so its forecasts count as full from ml_model.FULL_LEVEL.
+    """
+
+    return ml_model.FULL_LEVEL if source == "model" else 1.0
+
+
+def first_time_at(forecast, level: float, horizon: float):
+    """
+    First minute in [0, horizon] when forecast reaches level, or None.
+
+    A car park can fill at midday and be half empty again by closing time.
+    Comparing only the two ends of the day would miss that, so we step
+    through the window to bracket the first crossing, then use bisection
+    (Lab 4) inside that bracket.
+    """
+
+    if forecast(0.0) >= level:
+        return 0.0
+
+    start = 0.0
+
+    while start < horizon:
+
+        end = min(start + SEARCH_STEP_MINUTES, horizon)
+
+        if forecast(end) >= level:
+            return na.time_to_capacity(forecast, level, start, end)
+
+        start = end
+
+    return None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -141,7 +183,8 @@ def get_forecast_function(
         A callable that predicts occupied spaces.
 
     source:
-        "placeholder" until the trained ML model is integrated.
+        "model" when the trained model was used,
+        "placeholder" when the straight line was used.
 
     FORECAST LOGIC
     --------------
@@ -312,8 +355,18 @@ def get_forecast_function(
 
 
     # ───────────────────────────────────────────────────────────────────────
-    # STEP 7: Generate the straight-line forecast
+    # STEP 7: Trained model, or the straight-line forecast
     # ───────────────────────────────────────────────────────────────────────
+
+    model_curve = ml_model.model_forecast(
+        facility.name,
+        capacity,
+        min(capacity, max(0.0, occupancy_at_anchor)),
+        rate_per_minute,
+        anchor_time,
+        max_horizon_minutes,
+    )
+
 
     def forecast(t_minutes: float) -> float:
         """
@@ -321,7 +374,8 @@ def get_forecast_function(
 
         Formula:
 
-            forecast(t) = occupancy_at_anchor + rate * t
+            model:         predicted curve from ml_model.py
+            straight line: occupancy_at_anchor + rate * t
 
         The result is NOT clipped at capacity.
 
@@ -361,6 +415,12 @@ def get_forecast_function(
             )
 
 
+        if model_curve is not None:
+            return model_curve(
+                min(horizon, max_horizon_minutes)
+            )
+
+
         predicted = (
             occupancy_at_anchor
             + rate_per_minute * horizon
@@ -373,6 +433,10 @@ def get_forecast_function(
     # STEP 8: Return forecast and source
     # ───────────────────────────────────────────────────────────────────────
 
-    source = "placeholder"
+    source = (
+        "model"
+        if model_curve is not None
+        else "placeholder"
+    )
 
     return forecast, source

@@ -19,9 +19,9 @@ import Auth       from "./tabs/Auth";
 import { AuthProvider, useAuth } from "./AuthContext";
 
 const TABS = [
-  { id: "calculator", label: "Calculator", Component: Calculator },
-  { id: "facilities", label: "Facilities", Component: Facilities },
+  { id: "facilities", label: "Car parks",  Component: Facilities },
   { id: "forecast",   label: "Forecast",   Component: Forecast   },
+  { id: "calculator", label: "Calculator", Component: Calculator },
   { id: "assistant",  label: "Assistant",  Component: Assistant  },
   { id: "auth",       label: "Account",     Component: Auth       },
 ];
@@ -73,12 +73,13 @@ function TabbedApp() {
   return (
     <>
       <header className="topbar">
-        <span className="brand">SmartPark</span>
+        <span className="brand"><span className="brand-sign" aria-hidden="true">P</span>SmartPark</span>
         <nav>
           {TABS.map((t) => (
             <button
               key={t.id}
               className={activeTab === t.id ? "active" : ""}
+              aria-current={activeTab === t.id ? "page" : undefined}
               onClick={() => setActiveTab(t.id)}
             >
               {t.label}
